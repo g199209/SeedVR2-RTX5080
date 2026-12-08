@@ -153,11 +153,15 @@ def main():
                 frames=count,
                 pts_match=True,
                 ssim=score,
-                luma_psnr_dB=float(10 * np.log10(255**2 / (squared / count))),
+                luma_psnr_dB=float(10 * np.log10(255**2 / (squared / count)))
+                if squared
+                else None,
+                luma_identical=bool(squared == 0),
                 temporal_luma_mae=delta / max(1, count - 1),
                 streams=out,
             ),
             indent=2,
+            allow_nan=False,
         )
     )
 
