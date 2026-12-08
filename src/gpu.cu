@@ -1,0 +1,126 @@
+#include "gpu.cuh"
+#include <algorithm>
+#include <cub/block/block_reduce.cuh>
+#include <cuda_bf16.h>
+
+void check(cudaError_t s,const char* f){if(s!=cudaSuccess)throw std::runtime_error(std::string(f)+": "+cudaGetErrorString(s));}
+void check(cudnnStatus_t s,const char* f){if(s!=CUDNN_STATUS_SUCCESS)throw std::runtime_error(std::string(f)+": "+cudnnGetErrorString(s));}
+void check(cublasStatus_t s,const char* f){if(s!=CUBLAS_STATUS_SUCCESS)throw std::runtime_error(std::string(f)+": "+cublasGetStatusString(s));}
+Buffer::Buffer(size_t bytes){
+    void* p{}; GPU(cudaMallocAsync(&p,bytes,0));
+    storage={p,[](void* ptr){cudaFreeAsync(ptr,0);}};
+}
+Tensor::Tensor(int frames,int height,int width,int channels):t(frames),h(height),w(width),c(channels){
+    if(t<=0||h<=0||w<=0||c<=0)throw std::runtime_error("empty tensor");
+    buf=Buffer(size()*sizeof(half));
+}
+int grid(size_t n){return static_cast<int>((n+255)/256);}
+Compute::Compute(){
+    GPU(cudnnCreate(&dnn));GPU(cublasCreate(&blas));GPU(cublasLtCreate(&lt));work=Buffer(scratch);
+    cudaMemPool_t pool;GPU(cudaDeviceGetDefaultMemPool(&pool,0));
+    uint64_t keep=512ull<<20;GPU(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&keep));
+}
+Compute::~Compute(){cublasLtDestroy(lt);cublasDestroy(blas);cudnnDestroy(dnn);}
+__global__ void from_bf16(half* dest,const __nv_bfloat16* src,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dest[i]=__float2half(__bfloat162float(src[i]));
+}
+Buffer DeviceWeights::get(const std::string& key){
+    auto it=cache.find(key); if(it!=cache.end())return it->second;
+    const auto& w=file[key];Buffer value(w.bytes.size());
+    GPU(cudaMemcpyAsync(value.storage.get(),w.bytes.data(),w.bytes.size(),cudaMemcpyHostToDevice));
+    if(w.dtype=="BF16"){
+        Buffer converted(w.bytes.size());int n=w.bytes.size()/2;
+        from_bf16<<<grid(n),256>>>(converted.as<half>(),value.as<__nv_bfloat16>(),n);value=converted;
+    }
+    return cache.emplace(key,value).first->second;
+}
+__global__ void reorder_filter(half* dst,const half* src,int n,int cin,int volume){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n){int c=i%cin,v=i/cin%volume,k=i/(cin*volume);dst[i]=src[(k*cin+c)*volume+v];}
+}
+Buffer DeviceWeights::filter(const std::string& key){
+    auto tag=key+"@ndhwc";auto it=cache.find(tag);if(it!=cache.end())return it->second;
+    auto& w=file[key];if(w.dtype!="F16"||w.shape.size()!=5)throw std::runtime_error("invalid conv filter "+key);
+    Buffer src=get(key), out(w.bytes.size());int n=w.bytes.size()/2;
+    reorder_filter<<<grid(n),256>>>(out.as<half>(),src.as<half>(),n,w.shape[1],w.shape[2]*w.shape[3]*w.shape[4]);
+    cache.erase(key);
+    return cache.emplace(tag,out).first->second;
+}
+__global__ void add_values(half* dst,const half* src,size_t n,int period){
+    size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i<n)dst[i]=__hadd(dst[i],src[period?i%period:i]);
+}
+void add(Tensor& x,const Tensor& y){
+    if(x.size()!=y.size())throw std::runtime_error("residual shape mismatch");
+    add_values<<<grid(x.size()),256>>>(x.data(),y.data(),x.size(),0);
+}
+void bias_add(Tensor& x,const half* bias){add_values<<<grid(x.size()),256>>>(x.data(),bias,x.size(),x.c);}
+Tensor linear(Compute& g,DeviceWeights& weights,const Tensor& x,const std::string& key){
+    auto& shape=weights.file[key+".weight"].shape;
+    if(shape.size()!=2||shape[1]!=x.c||weights.file[key+".weight"].dtype!="F16")throw std::runtime_error("invalid FP16 linear "+key);
+    Tensor y(x.t,x.h,x.w,shape[0]);auto w=weights.get(key+".weight");
+    const float one=1,zero=0;
+    GPU(cublasGemmEx(g.blas,CUBLAS_OP_T,CUBLAS_OP_N,y.c,x.rows(),x.c,&one,w.storage.get(),CUDA_R_16F,x.c,
+        x.data(),CUDA_R_16F,x.c,&zero,y.data(),CUDA_R_16F,y.c,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    if(weights.file.contains(key+".bias"))bias_add(y,weights.get(key+".bias").as<half>());
+    return y;
+}
+using Reduce=cub::BlockReduce<float,256>;
+__global__ void softmax_rows(half* scores,int keys,float scale){
+    auto* row=scores+size_t(blockIdx.x)*keys;
+    __shared__ Reduce::TempStorage tmp;__shared__ float mx,inv;
+    float m=-INFINITY;
+    for(int k=threadIdx.x;k<keys;k+=256)m=fmaxf(m,__half2float(row[k]));
+    float a=Reduce(tmp).Reduce(m,cuda::maximum<>{});if(!threadIdx.x)mx=a;__syncthreads();
+    float sum=0;for(int k=threadIdx.x;k<keys;k+=256)sum+=expf((__half2float(row[k])-mx)*scale);
+    float b=Reduce(tmp).Sum(sum);if(!threadIdx.x)inv=1.f/b;__syncthreads();
+    for(int k=threadIdx.x;k<keys;k+=256)row[k]=__float2half(expf((__half2float(row[k])-mx)*scale)*inv);
+}
+Tensor attention(Compute& g,const Tensor& q,const Tensor& k,const Tensor& v,int heads){
+    int keys=k.rows(),queries=q.rows(),dim=q.c/heads;
+    Tensor y(q.t,q.h,q.w,q.c);
+    const int tile=std::min(queries,std::max(1,int((16ull<<20)/(2ull*heads*keys))));
+    Buffer scores(size_t(tile)*keys*heads*2);const float one=1,zero=0;
+    for(int start=0;start<queries;start+=tile){
+        int count=std::min(tile,queries-start);
+        GPU(cublasGemmStridedBatchedEx(g.blas,CUBLAS_OP_T,CUBLAS_OP_N,keys,count,dim,&one,
+            k.data(),CUDA_R_16F,k.c,dim,q.data()+size_t(start)*q.c,CUDA_R_16F,q.c,dim,
+            &zero,scores.storage.get(),CUDA_R_16F,keys,size_t(keys)*count,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        softmax_rows<<<count*heads,256>>>(scores.as<half>(),keys,1.f/std::sqrt(float(dim)));
+        GPU(cublasGemmStridedBatchedEx(g.blas,CUBLAS_OP_N,CUBLAS_OP_N,dim,count,keys,&one,
+            v.data(),CUDA_R_16F,v.c,dim,scores.storage.get(),CUDA_R_16F,keys,size_t(keys)*count,
+            &zero,y.data()+size_t(start)*q.c,CUDA_R_16F,y.c,dim,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    }
+    return y;
+}
+__global__ void group_stats(const half* x,float2* partial,int pixels,int c,int tiles){
+    int group=blockIdx.y,frame=blockIdx.z,per=c/32;
+    int base=blockIdx.x*256*8;
+    float sum=0,sq=0;
+    for(int elem=base+threadIdx.x;elem<min(base+2048,pixels*per);elem+=256){
+        float f=__half2float(x[(size_t(frame)*pixels+elem/per)*c+group*per+elem%per]);sum+=f;sq+=f*f;
+    }
+    __shared__ Reduce::TempStorage tmp;
+    float a=Reduce(tmp).Sum(sum);__syncthreads();float b=Reduce(tmp).Sum(sq);
+    if(!threadIdx.x)partial[(frame*32+group)*tiles+blockIdx.x]=make_float2(a,b);
+}
+__global__ void finalize_stats(const float2* partial,float2* stats,int tiles,int n){
+    float s=0,ss=0;
+    for(int i=threadIdx.x;i<tiles;i+=256){auto p=partial[blockIdx.x*tiles+i];s+=p.x;ss+=p.y;}
+    __shared__ Reduce::TempStorage tmp;float a=Reduce(tmp).Sum(s);__syncthreads();float b=Reduce(tmp).Sum(ss);
+    if(!threadIdx.x){float mu=a/n;stats[blockIdx.x]=make_float2(mu,rsqrtf(fmaxf(0.f,b/n-mu*mu)+1e-6f));}
+}
+__global__ void normalize(half* y,const half* x,const half* w,const half* b,const float2* stats,int pixels,int c,size_t n,bool silu){
+    size_t i=size_t(blockIdx.x)*256+threadIdx.x;if(i>=n)return;
+    int channel=i%c;auto p=stats[(i/(size_t(pixels)*c))*32+channel/(c/32)];
+    float f=(float(x[i])-p.x)*p.y*float(w[channel])+float(b[channel]);
+    y[i]=silu?f/(1.f+expf(-f)):f;
+}
+Tensor group_norm(DeviceWeights& weights,const Tensor& x,const std::string& key,bool silu){
+    int pixels=x.h*x.w, n=pixels*(x.c/32),tiles=(n+2047)/2048;
+    Buffer partial(size_t(x.t)*32*tiles*sizeof(float2)),stats(x.t*32*sizeof(float2));Tensor y(x.t,x.h,x.w,x.c);
+    group_stats<<<dim3(tiles,32,x.t),256>>>(x.data(),partial.as<float2>(),pixels,x.c,tiles);
+    finalize_stats<<<x.t*32,256>>>(partial.as<float2>(),stats.as<float2>(),tiles,n);
+    normalize<<<grid(x.size()),256>>>(y.data(),x.data(),weights.get(key+".weight").as<half>(),weights.get(key+".bias").as<half>(),stats.as<float2>(),pixels,x.c,x.size(),silu);
+    return y;
+}

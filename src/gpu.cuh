@@ -1,0 +1,52 @@
+#pragma once
+#include "weights.hpp"
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cublas_v2.h>
+#include <cublasLt.h>
+#include <cudnn.h>
+#include <map>
+#include <memory>
+#include <stdexcept>
+
+void check(cudaError_t, const char*);
+void check(cudnnStatus_t, const char*);
+void check(cublasStatus_t, const char*);
+#define GPU(f) check((f), #f)
+struct Buffer {
+    std::shared_ptr<void> storage;
+    Buffer() = default;
+    explicit Buffer(size_t bytes);
+    template<class T> T* as() const { return static_cast<T*>(storage.get()); }
+};
+struct Tensor {
+    Buffer buf;
+    int t=0,h=0,w=0,c=0;
+    Tensor() = default;
+    Tensor(int frames, int height, int width, int channels);
+    size_t rows() const { return size_t(t)*h*w; }
+    size_t size() const { return rows()*c; }
+    half* data() const { return buf.as<half>(); }
+};
+struct DeviceWeights {
+    const Weights& file;
+    std::map<std::string,Buffer> cache;
+    explicit DeviceWeights(const Weights& f):file(f){}
+    Buffer get(const std::string&);
+    Buffer filter(const std::string&);
+};
+struct Compute {
+    cudnnHandle_t dnn{};
+    cublasHandle_t blas{};
+    cublasLtHandle_t lt{};
+    Buffer work;
+    static constexpr size_t scratch = 96ull<<20;
+    Compute();
+    ~Compute();
+};
+int grid(size_t n);
+Tensor linear(Compute&, DeviceWeights&, const Tensor&, const std::string&);
+Tensor attention(Compute&, const Tensor&, const Tensor&, const Tensor&, int heads);
+void add(Tensor& x,const Tensor& residual);
+Tensor group_norm(DeviceWeights&, const Tensor&, const std::string&, bool silu);
+void bias_add(Tensor&,const half*);
