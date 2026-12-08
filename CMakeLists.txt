@@ -15,7 +15,7 @@ find_path(JSON_INCLUDE yyjson.h REQUIRED)
 find_library(JSON_LIBRARY yyjson REQUIRED)
 pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat>=63 libavcodec>=63 libavutil>=61 libswscale)
 find_library(CUDNN_LIBRARY cudnn PATHS "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}" NO_DEFAULT_PATH REQUIRED)
-add_library(seedvr_core STATIC src/weights.cpp src/gpu.cu src/vae.cu src/quant.cu src/video.cpp src/image.cu)
+add_library(seedvr_core STATIC src/weights.cpp src/gpu.cu src/vae.cu src/conv.cu src/winograd.cu src/quant.cu src/video.cpp src/image.cu)
 target_include_directories(seedvr_core PUBLIC src)
 target_compile_options(seedvr_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
 target_link_libraries(seedvr_core PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt ${CUDNN_LIBRARY} ${JSON_LIBRARY} PkgConfig::AV)
@@ -27,3 +27,13 @@ add_executable(validate_vae EXCLUDE_FROM_ALL tests/validate_vae.cu)
 target_link_libraries(validate_vae PRIVATE seedvr_core)
 add_executable(validate_resize EXCLUDE_FROM_ALL tests/validate_resize.cu)
 target_link_libraries(validate_resize PRIVATE seedvr_core)
+add_executable(bench_vae EXCLUDE_FROM_ALL tests/bench_vae.cu)
+target_link_libraries(bench_vae PRIVATE seedvr_core)
+
+include(FetchContent)
+FetchContent_Declare(cutlass_headers
+    URL https://codeload.github.com/NVIDIA/cutlass/tar.gz/refs/tags/v4.9.0
+    URL_HASH SHA256=9d64fe4f29d02b040ee43907b20710e2951c75a9e42c0353fff3428d160ed3a5
+    SOURCE_SUBDIR headers_only)
+FetchContent_MakeAvailable(cutlass_headers)
+target_include_directories(seedvr_core SYSTEM PRIVATE ${cutlass_headers_SOURCE_DIR}/include)
