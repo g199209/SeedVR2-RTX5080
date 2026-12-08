@@ -1,0 +1,16 @@
+{
+  "version": 6,
+  "configurePresets": [{
+    "name": "rtx5080",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/build",
+    "cacheVariables": {
+      "CMAKE_BUILD_TYPE": "Release",
+      "CMAKE_CXX_COMPILER": "/usr/bin/clang++-21",
+      "CMAKE_CUDA_COMPILER": "/usr/local/cuda-13.3/bin/nvcc",
+      "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/clang++-21",
+      "CMAKE_CUDA_ARCHITECTURES": "120"
+    }
+  }],
+  "buildPresets": [{"name":"rtx5080","configurePreset":"rtx5080"}]
+}
