@@ -1,34 +1,23 @@
 cmake_minimum_required(VERSION 3.25)
 project(seedvr2 LANGUAGES CXX CUDA)
+
 set(CMAKE_CXX_STANDARD 23)
-# CMake 4.1 predates nvcc 13.3 CUDA C++23 support.
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+# CMake 4.1 predates nvcc 13.3's CUDA C++23 support.
 set(CMAKE_CUDA23_STANDARD_COMPILE_OPTION "-std=c++23")
 set(CMAKE_CUDA23_EXTENSION_COMPILE_OPTION "-std=c++23")
 set(CMAKE_CUDA_STANDARD 23)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_ARCHITECTURES 120)
-find_package(CUDAToolkit 13 REQUIRED)
+
+find_package(CUDAToolkit 13.3 REQUIRED)
 find_package(PkgConfig REQUIRED)
+pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat>=63 libavcodec>=63 libavutil>=61)
 find_path(JSON_INCLUDE yyjson.h REQUIRED)
 find_library(JSON_LIBRARY yyjson REQUIRED)
-pkg_check_modules(AV REQUIRED IMPORTED_TARGET libavformat>=63 libavcodec>=63 libavutil>=61 libswscale)
 find_library(CUDNN_LIBRARY cudnn PATHS "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}" NO_DEFAULT_PATH REQUIRED)
-add_library(seedvr_core STATIC src/weights.cpp src/gpu.cu src/vae.cu src/conv.cu src/winograd.cu src/quant.cu src/dit.cu src/flash.cu src/sdpa.cu src/video.cpp src/image.cu)
-target_include_directories(seedvr_core PUBLIC src)
-target_compile_options(seedvr_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
-target_link_libraries(seedvr_core PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt ${CUDNN_LIBRARY} ${JSON_LIBRARY} PkgConfig::AV)
 set(CMAKE_BUILD_RPATH "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE};${CUDAToolkit_LIBRARY_DIR}")
-target_include_directories(seedvr_core PRIVATE ${JSON_INCLUDE})
-add_executable(seedvr2 src/main.cpp)
-target_link_libraries(seedvr2 PRIVATE seedvr_core)
-add_executable(validate_vae EXCLUDE_FROM_ALL tests/validate_vae.cu)
-target_link_libraries(validate_vae PRIVATE seedvr_core)
-add_executable(validate_resize EXCLUDE_FROM_ALL tests/validate_resize.cu)
-target_link_libraries(validate_resize PRIVATE seedvr_core)
-add_executable(bench_vae EXCLUDE_FROM_ALL tests/bench_vae.cu)
-target_link_libraries(bench_vae PRIVATE seedvr_core)
 
 include(FetchContent)
 FetchContent_Declare(cutlass_headers
@@ -36,7 +25,23 @@ FetchContent_Declare(cutlass_headers
     URL_HASH SHA256=9d64fe4f29d02b040ee43907b20710e2951c75a9e42c0353fff3428d160ed3a5
     SOURCE_SUBDIR headers_only)
 FetchContent_MakeAvailable(cutlass_headers)
-target_include_directories(seedvr_core SYSTEM PRIVATE ${cutlass_headers_SOURCE_DIR}/include)
-add_executable(validate_dit EXCLUDE_FROM_ALL tests/validate_dit.cu)
-target_link_libraries(validate_dit PRIVATE seedvr_core)
-target_include_directories(seedvr_core SYSTEM PRIVATE ${cutlass_headers_SOURCE_DIR}/examples/41_fused_multi_head_attention)
+
+add_library(seedvr_core STATIC
+    src/weights.cpp src/gpu.cu
+    src/vae.cu src/conv.cu src/winograd.cu
+    src/quant.cu src/dit.cu src/sdpa.cu src/flash.cu
+    src/video.cpp src/image.cu src/pipeline.cu)
+target_include_directories(seedvr_core PUBLIC src PRIVATE ${JSON_INCLUDE})
+target_include_directories(seedvr_core SYSTEM PRIVATE
+    ${cutlass_headers_SOURCE_DIR}/include
+    ${cutlass_headers_SOURCE_DIR}/examples/41_fused_multi_head_attention)
+target_compile_options(seedvr_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
+target_link_libraries(seedvr_core PUBLIC
+    CUDA::cudart CUDA::cublas CUDA::cublasLt ${CUDNN_LIBRARY} ${JSON_LIBRARY} PkgConfig::AV)
+
+add_executable(seedvr2 src/main.cpp)
+target_link_libraries(seedvr2 PRIVATE seedvr_core)
+foreach(tool IN ITEMS validate_vae validate_dit validate_resize bench_vae)
+    add_executable(${tool} EXCLUDE_FROM_ALL tests/${tool}.cu)
+    target_link_libraries(${tool} PRIVATE seedvr_core)
+endforeach()

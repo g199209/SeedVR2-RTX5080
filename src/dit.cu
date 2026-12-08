@@ -218,6 +218,9 @@ Dit::Dit(Compute& g, const Weights& f, size_t max_tokens) : gpu(g), weights(f, t
 }
 Tensor Dit::denoise(const Tensor& latent, const Noise& noise,
                     const std::function<void(const Tensor&)>& first_block) {
+    if (latent.c != 16 || latent.h % 2 || latent.w % 2 || noise.t != latent.t || noise.h != latent.h ||
+        noise.w != latent.w)
+        throw std::runtime_error("invalid DiT latent or noise shape");
     Tensor patches(latent.t, latent.h / 2, latent.w / 2, 132);
     patchify<<<grid(patches.size()), 256>>>(patches.bf(), latent.data(), noise.samples.as<float>(),
                                             latent.h, latent.w, patches.size());

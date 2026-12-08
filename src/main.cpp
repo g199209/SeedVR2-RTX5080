@@ -1,15 +1,53 @@
+#include "pipeline.hpp"
 #include "weights.hpp"
+#include <charconv>
 #include <iostream>
-
+#include <string_view>
+template <class T> T integer(std::string_view value) {
+    T result{};
+    auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (ec != std::errc() || end != value.data() + value.size())
+        throw std::runtime_error("invalid integer: " + std::string(value));
+    return result;
+}
 int main(int argc, char** argv) try {
     if (argc == 3 && std::string_view(argv[1]) == "inspect") {
         Weights weights(argv[2]);
         std::cout << argv[2] << ": " << weights.size() << " tensors\n";
         return 0;
     }
-    std::cerr << "Usage: seedvr2 inspect CHECKPOINT\n";
-    return 2;
-} catch (const std::exception& error) {
-    std::cerr << "seedvr2: " << error.what() << '\n';
+    if (argc < 3) {
+        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision int8|nvfp4] [--chunk 13] "
+                     "[--tile 768] [--seed 42] [--models DIR]\n"
+                     "       seedvr2 inspect CHECKPOINT\n";
+        return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
+    }
+    Options opts{argv[1], argv[2], model_root};
+    for (int i = 3; i < argc; i += 2) {
+        if (i + 1 == argc)
+            throw std::runtime_error("missing option value");
+        std::string_view key = argv[i], value = argv[i + 1];
+        if (key == "--precision") {
+            if (value != "int8" && value != "nvfp4")
+                throw std::runtime_error("unknown DiT precision");
+            opts.nvfp4 = value == "nvfp4";
+        } else if (key == "--chunk")
+            opts.chunk = integer<int>(value);
+        else if (key == "--tile")
+            opts.tile = integer<int>(value);
+        else if (key == "--seed")
+            opts.seed = integer<uint32_t>(value);
+        else if (key == "--models")
+            opts.models = value;
+        else
+            throw std::runtime_error("unknown option: " + std::string(key));
+    }
+    if (opts.chunk < 1 || opts.chunk > 129 || (opts.chunk - 1) % 4)
+        throw std::runtime_error("chunk must be 4n+1 in [1,129]");
+    if (opts.tile < 128 || opts.tile > 1536 || opts.tile % 16)
+        throw std::runtime_error("tile must be a multiple of 16 in [128,1536]");
+    restore(opts);
+} catch (const std::exception& e) {
+    std::cerr << "seedvr2: " << e.what() << '\n';
     return 1;
 }

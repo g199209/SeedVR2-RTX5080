@@ -8,36 +8,47 @@ extern "C" {
 #include <functional>
 #include <memory>
 #include <vector>
-struct FrameFree {void operator()(AVFrame* p)const{av_frame_free(&p);}};
-struct PacketFree {void operator()(AVPacket* p)const{av_packet_free(&p);}};
-using Frame=std::unique_ptr<AVFrame,FrameFree>;
-using Packet=std::unique_ptr<AVPacket,PacketFree>;
-struct Timing {int64_t pts,duration;};
+struct FrameFree {
+    void operator()(AVFrame* p) const {
+        av_frame_free(&p);
+    }
+};
+struct PacketFree {
+    void operator()(AVPacket* p) const {
+        av_packet_free(&p);
+    }
+};
+using Frame = std::unique_ptr<AVFrame, FrameFree>;
+using Packet = std::unique_ptr<AVPacket, PacketFree>;
+struct Timing {
+    int64_t pts, duration;
+};
 class VideoInput {
-public:
+  public:
     explicit VideoInput(const std::filesystem::path&);
     ~VideoInput();
     void read(const std::function<void(const AVFrame&)>&);
     AVFormatContext* format{};
     AVCodecContext* decoder{};
     AVBufferRef* device{};
-    int video=-1,audio=-1;
+    int video = -1, audio = -1;
     std::vector<Packet> audio_packets;
     std::vector<Timing> timing;
 };
 class VideoOutput {
-public:
-    VideoOutput(const std::filesystem::path&,VideoInput&);
+  public:
+    VideoOutput(const std::filesystem::path&, VideoInput&);
     ~VideoOutput();
     Frame frame();
     void write(AVFrame*);
     void finish();
-private:
+
+  private:
     void drain();
     VideoInput& input;
     AVFormatContext* format{};
     AVCodecContext* encoder{};
-    AVStream *video{},*audio{};
-    size_t next_audio=0;
-    void audio_until(int64_t,bool);
+    AVStream *video{}, *audio{};
+    size_t next_audio = 0;
+    void audio_until(int64_t, bool);
 };

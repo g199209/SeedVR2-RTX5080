@@ -1,4 +1,5 @@
 #include "conv.cuh"
+#include <cutlass/conv/conv3d_problem_size.h>
 #include <cutlass/conv/device/implicit_gemm_convolution.h>
 #include <cutlass/conv/kernel/default_conv3d_fprop.h>
 namespace {

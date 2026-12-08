@@ -13,15 +13,22 @@ struct Weight {
     std::span<const std::byte> bytes;
 };
 class Weights {
-public:
+  public:
     explicit Weights(const std::filesystem::path& path);
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
-    const Weight& operator[](const std::string& key) const { return entries.at(key); }
-    bool contains(const std::string& key) const { return entries.contains(key); }
-    size_t size() const { return entries.size(); }
-private:
+    const Weight& operator[](const std::string& key) const {
+        return entries.at(key);
+    }
+    bool contains(const std::string& key) const {
+        return entries.contains(key);
+    }
+    size_t size() const {
+        return entries.size();
+    }
+
+  private:
     void* mapping{};
     size_t length{};
     std::map<std::string, Weight> entries;

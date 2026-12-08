@@ -30,6 +30,12 @@ int grid(size_t n) {
     return static_cast<int>((n + 255) / 256);
 }
 Compute::Compute() {
+    cudaDeviceProp device{};
+    GPU(cudaGetDeviceProperties(&device, 0));
+    if (device.major != 12 || device.minor != 0)
+        throw std::runtime_error("this build targets Blackwell sm_120");
+    if (cudnnGetVersion() < 92900)
+        throw std::runtime_error("cuDNN 9.29 or newer is required; check the runtime library path");
     GPU(cudnnCreate(&dnn));
     GPU(cublasCreate(&blas));
     GPU(cublasLtCreate(&lt));

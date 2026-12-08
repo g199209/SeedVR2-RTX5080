@@ -1,4 +1,5 @@
 """Export tensors for native 7B validation from the installed ComfyUI runtime."""
+
 import argparse
 import sys
 from pathlib import Path
@@ -10,8 +11,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("comfy", type=Path)
 parser.add_argument("weights", type=Path)
 parser.add_argument("output", type=Path)
-parser.add_argument("--latent", type=Path, required=True,
-                    help="THWC FP16 conditioning from reference_crop.py")
+parser.add_argument(
+    "--latent",
+    type=Path,
+    required=True,
+    help="THWC FP16 conditioning from reference_crop.py",
+)
 args = parser.parse_args()
 sys.path.insert(0, str(args.comfy.resolve()))
 import comfy.model_management as mm
@@ -36,7 +41,11 @@ with torch.inference_mode():
     save("z.f16", z.movedim(1, -1))
     save("noise.f16", noise.movedim(1, -1))
 
-    probe = torch.randn((128, 3072), generator=torch.Generator().manual_seed(33)).cuda().to(dtype)
+    probe = (
+        torch.randn((128, 3072), generator=torch.Generator().manual_seed(33))
+        .cuda()
+        .to(dtype)
+    )
     save("linear_in.f16", probe)
     save("linear_out.f16", model.blocks[0].attn.proj_qkv.vid(probe))
 
@@ -45,8 +54,10 @@ with torch.inference_mode():
 
     handle = model.blocks[0].register_forward_hook(record_first_block)
     velocity = model(
-        noise.to(dtype), torch.tensor([1000.], device="cuda", dtype=dtype),
-        model.positive_conditioning.unsqueeze(0).to(dtype), condition=cond.to(dtype),
+        noise.to(dtype),
+        torch.tensor([1000.0], device="cuda", dtype=dtype),
+        model.positive_conditioning.unsqueeze(0).to(dtype),
+        condition=cond.to(dtype),
         transformer_options={"cond_or_uncond": [0]},
     )
     handle.remove()
