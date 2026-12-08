@@ -194,6 +194,11 @@ void restore(const Options& options) {
     if (fs::exists(options.output))
         throw std::runtime_error("output already exists: " + options.output.string());
     Timer timer;
+    PartialOutput tmp(options.output);
+    Weights vae_file(options.models / vae_name),
+        dit_file(options.models / (options.nvfp4 ? fp4_name : int8_name));
+    validate_vae_schema(vae_file);
+    validate_dit_schema(dit_file, options.nvfp4);
     VideoInput input(options.input);
     Compute gpu;
     Scratch refs;
@@ -225,7 +230,6 @@ void restore(const Options& options) {
     std::cerr << "frames=" << frames << " latents=" << latents << " tiles=" << tiles.size()
               << " precision=" << (options.nvfp4 ? "nvfp4" : "int8") << '\n';
     timer.stage("NVDEC + Lanczos");
-    Weights vae_file(options.models / vae_name);
     Tensor encoded(latents, LH, LW, 16);
     {
         Vae vae(gpu, vae_file);
@@ -248,9 +252,8 @@ void restore(const Options& options) {
     timer.stage("VAE encode");
     Tensor merged(latents, LH, LW, 16);
     {
-        Weights file(options.models / (options.nvfp4 ? fp4_name : int8_name));
         int chunk = (options.chunk - 1) / 4 + 1, ov = std::min(2, chunk - 1);
-        Dit model(gpu, file, size_t(std::min(chunk, latents)) * LH * LW / 4);
+        Dit model(gpu, dit_file, size_t(std::min(chunk, latents)) * LH * LW / 4);
         std::map<int, Noise> noise;
         for (int f = 0; f < latents; f += chunk - ov) {
             int length = std::min(chunk, latents - f);
@@ -283,7 +286,6 @@ void restore(const Options& options) {
     }
     merged = {};
     timer.stage("VAE decode");
-    PartialOutput tmp(options.output);
     {
         VideoOutput output(tmp.path(), input);
         Buffer acc(frame_bytes * 4), den(size_t(H) * W * 4), ref(frame_bytes);

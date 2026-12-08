@@ -18,9 +18,9 @@ class Weights {
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;
-    const Weight& operator[](const std::string& key) const {
-        return entries.at(key);
-    }
+    const Weight& operator[](const std::string& key) const;
+    void expect(const std::string& key, std::string_view type,
+                std::initializer_list<int64_t> shape) const;
     bool contains(const std::string& key) const {
         return entries.contains(key);
     }
@@ -37,3 +37,6 @@ inline constexpr auto model_root = "./models";
 inline constexpr auto vae_name = "seedvr2_ema_vae_fp16.safetensors";
 inline constexpr auto int8_name = "seedvr2_7b_int8_convrot.safetensors";
 inline constexpr auto fp4_name = "seedvr2_7b_nvfp4.safetensors";
+
+void validate_vae_schema(const Weights&);
+void validate_dit_schema(const Weights&, bool nvfp4);

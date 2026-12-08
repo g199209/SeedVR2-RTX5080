@@ -13,6 +13,10 @@ template <class T> T integer(std::string_view value) {
 int main(int argc, char** argv) try {
     if (argc == 3 && std::string_view(argv[1]) == "inspect") {
         Weights weights(argv[2]);
+        if (weights.contains("encoder.conv_in.weight"))
+            validate_vae_schema(weights);
+        if (weights.contains("blocks.0.attn.proj_qkv.vid.weight"))
+            validate_dit_schema(weights, weights["blocks.0.attn.proj_qkv.vid.weight"].dtype == "U8");
         std::cout << argv[2] << ": " << weights.size() << " tensors\n";
         return 0;
     }
