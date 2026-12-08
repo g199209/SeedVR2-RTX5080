@@ -2,6 +2,8 @@
 #include "weights.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+using Brain = __nv_bfloat16;
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cudnn.h>
@@ -26,12 +28,14 @@ struct Tensor {
     Tensor(int frames, int height, int width, int channels);
     size_t rows() const { return size_t(t)*h*w; }
     size_t size() const { return rows()*c; }
+    Brain* bf() const { return buf.as<Brain>(); }
     half* data() const { return buf.as<half>(); }
 };
 struct DeviceWeights {
     const Weights& file;
     std::map<std::string,Buffer> cache;
-    explicit DeviceWeights(const Weights& f):file(f){}
+    bool brain;
+    explicit DeviceWeights(const Weights& f,bool bf=false):file(f),brain(bf){}
     Buffer get(const std::string&);
     Buffer filter(const std::string&);
 };
@@ -46,7 +50,7 @@ struct Compute {
 };
 int grid(size_t n);
 Tensor linear(Compute&, DeviceWeights&, const Tensor&, const std::string&);
-Tensor attention(Compute&, const Tensor&, const Tensor&, const Tensor&, int heads);
+Tensor attention(Compute&, const Tensor&, const Tensor&, const Tensor&, int heads,bool brain=false);
 void add(Tensor& x,const Tensor& residual);
 Tensor group_norm(DeviceWeights&, const Tensor&, const std::string&, bool silu);
 void bias_add(Tensor&,const half*);

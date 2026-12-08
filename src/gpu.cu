@@ -24,11 +24,16 @@ Compute::~Compute(){cublasLtDestroy(lt);cublasDestroy(blas);cudnnDestroy(dnn);}
 __global__ void from_bf16(half* dest,const __nv_bfloat16* src,int n){
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dest[i]=__float2half(__bfloat162float(src[i]));
 }
+__global__ void to_brain(Brain* dst,const half* src,int n){
+    int i=blockIdx.x*256+threadIdx.x;if(i<n)dst[i]=float(src[i]);
+}
 Buffer DeviceWeights::get(const std::string& key){
     auto it=cache.find(key); if(it!=cache.end())return it->second;
     const auto& w=file[key];Buffer value(w.bytes.size());
     GPU(cudaMemcpyAsync(value.storage.get(),w.bytes.data(),w.bytes.size(),cudaMemcpyHostToDevice));
-    if(w.dtype=="BF16"){
+    if(brain && w.dtype=="F16"){
+        Buffer converted(w.bytes.size());int n=w.bytes.size()/2;to_brain<<<grid(n),256>>>(converted.as<Brain>(),value.as<half>(),n);value=converted;
+    }else if(!brain && w.dtype=="BF16"){
         Buffer converted(w.bytes.size());int n=w.bytes.size()/2;
         from_bf16<<<grid(n),256>>>(converted.as<half>(),value.as<__nv_bfloat16>(),n);value=converted;
     }
@@ -46,7 +51,7 @@ Buffer DeviceWeights::filter(const std::string& key){
     cache.erase(key);
     return cache.emplace(tag,out).first->second;
 }
-__global__ void add_values(half* dst,const half* src,size_t n,int period){
+template<class T> __global__ void add_values(T* dst,const T* src,size_t n,int period){
     size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i<n)dst[i]=__hadd(dst[i],src[period?i%period:i]);
 }
@@ -60,23 +65,29 @@ Tensor linear(Compute& g,DeviceWeights& weights,const Tensor& x,const std::strin
     if(shape.size()!=2||shape[1]!=x.c||weights.file[key+".weight"].dtype!="F16")throw std::runtime_error("invalid FP16 linear "+key);
     Tensor y(x.t,x.h,x.w,shape[0]);auto w=weights.get(key+".weight");
     const float one=1,zero=0;
-    GPU(cublasGemmEx(g.blas,CUBLAS_OP_T,CUBLAS_OP_N,y.c,x.rows(),x.c,&one,w.storage.get(),CUDA_R_16F,x.c,
-        x.data(),CUDA_R_16F,x.c,&zero,y.data(),CUDA_R_16F,y.c,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-    if(weights.file.contains(key+".bias"))bias_add(y,weights.get(key+".bias").as<half>());
+    auto type=weights.brain?CUDA_R_16BF:CUDA_R_16F;
+    GPU(cublasGemmEx(g.blas,CUBLAS_OP_T,CUBLAS_OP_N,y.c,x.rows(),x.c,&one,w.storage.get(),type,x.c,
+        x.data(),type,x.c,&zero,y.data(),type,y.c,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    if(weights.file.contains(key+".bias")){
+        auto bias=weights.get(key+".bias");
+        if(weights.brain)add_values<<<grid(y.size()),256>>>(y.bf(),bias.as<Brain>(),y.size(),y.c);
+        else bias_add(y,bias.as<half>());
+    }
     return y;
 }
 using Reduce=cub::BlockReduce<float,256>;
-__global__ void softmax_rows(half* scores,int keys,float scale){
+template<class T> __global__ void softmax_rows(T* scores,int keys,float scale){
     auto* row=scores+size_t(blockIdx.x)*keys;
     __shared__ Reduce::TempStorage tmp;__shared__ float mx,inv;
     float m=-INFINITY;
-    for(int k=threadIdx.x;k<keys;k+=256)m=fmaxf(m,__half2float(row[k]));
+    for(int k=threadIdx.x;k<keys;k+=256)m=fmaxf(m,float(row[k]));
     float a=Reduce(tmp).Reduce(m,cuda::maximum<>{});if(!threadIdx.x)mx=a;__syncthreads();
-    float sum=0;for(int k=threadIdx.x;k<keys;k+=256)sum+=expf((__half2float(row[k])-mx)*scale);
+    float sum=0;for(int k=threadIdx.x;k<keys;k+=256)sum+=expf((float(row[k])-mx)*scale);
     float b=Reduce(tmp).Sum(sum);if(!threadIdx.x)inv=1.f/b;__syncthreads();
-    for(int k=threadIdx.x;k<keys;k+=256)row[k]=__float2half(expf((__half2float(row[k])-mx)*scale)*inv);
+    for(int k=threadIdx.x;k<keys;k+=256)row[k]=T(expf((float(row[k])-mx)*scale)*inv);
 }
-Tensor attention(Compute& g,const Tensor& q,const Tensor& k,const Tensor& v,int heads){
+Tensor attention(Compute& g,const Tensor& q,const Tensor& k,const Tensor& v,int heads,bool brain){
+    auto type=brain?CUDA_R_16BF:CUDA_R_16F;
     int keys=k.rows(),queries=q.rows(),dim=q.c/heads;
     Tensor y(q.t,q.h,q.w,q.c);
     const int tile=std::min(queries,std::max(1,int((16ull<<20)/(2ull*heads*keys))));
@@ -84,12 +95,13 @@ Tensor attention(Compute& g,const Tensor& q,const Tensor& k,const Tensor& v,int 
     for(int start=0;start<queries;start+=tile){
         int count=std::min(tile,queries-start);
         GPU(cublasGemmStridedBatchedEx(g.blas,CUBLAS_OP_T,CUBLAS_OP_N,keys,count,dim,&one,
-            k.data(),CUDA_R_16F,k.c,dim,q.data()+size_t(start)*q.c,CUDA_R_16F,q.c,dim,
-            &zero,scores.storage.get(),CUDA_R_16F,keys,size_t(keys)*count,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-        softmax_rows<<<count*heads,256>>>(scores.as<half>(),keys,1.f/std::sqrt(float(dim)));
+            k.data(),type,k.c,dim,q.data()+size_t(start)*q.c,type,q.c,dim,
+            &zero,scores.storage.get(),type,keys,size_t(keys)*count,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        if(brain)softmax_rows<<<count*heads,256>>>(scores.as<Brain>(),keys,1.f/std::sqrt(float(dim)));
+        else softmax_rows<<<count*heads,256>>>(scores.as<half>(),keys,1.f/std::sqrt(float(dim)));
         GPU(cublasGemmStridedBatchedEx(g.blas,CUBLAS_OP_N,CUBLAS_OP_N,dim,count,keys,&one,
-            v.data(),CUDA_R_16F,v.c,dim,scores.storage.get(),CUDA_R_16F,keys,size_t(keys)*count,
-            &zero,y.data()+size_t(start)*q.c,CUDA_R_16F,y.c,dim,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            v.data(),type,v.c,dim,scores.storage.get(),type,keys,size_t(keys)*count,
+            &zero,y.data()+size_t(start)*q.c,type,y.c,dim,heads,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
     }
     return y;
 }
