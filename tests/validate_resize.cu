@@ -9,7 +9,8 @@ int main(int argc, char** argv) try {
     if (argc != 3 && !all)
         return 2;
     VideoInput input(argv[1]);
-    constexpr size_t n = 2688 * 1536 * 3;
+    auto geometry = FrameGeometry::scaled(input.size, 2.0);
+    const size_t n = geometry.output.pixels() * 3;
     std::vector<uint8_t> actual(n), ref(n);
     std::ifstream stream(argv[2], std::ios::binary);
     double worst = 0;
@@ -19,8 +20,8 @@ int main(int argc, char** argv) try {
             return;
         if (!stream.read(reinterpret_cast<char*>(ref.data()), n))
             throw std::runtime_error("truncated RGB8 fixture");
-        auto buf =
-            resize_frame(frame, color_matrix(input.format->streams[input.video]->codecpar, &frame));
+        auto buf = resize_frame(frame, geometry,
+                                color_matrix(input.format->streams[input.video]->codecpar, &frame));
         GPU(cudaMemcpy(actual.data(), buf.storage.get(), n, cudaMemcpyDeviceToHost));
         double sum = 0, bias = 0;
         int mx = 0;

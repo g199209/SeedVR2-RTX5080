@@ -3,11 +3,11 @@
 #include <charconv>
 #include <iostream>
 #include <string_view>
-template <class T> T integer(std::string_view value) {
+template <class T> T number(std::string_view value) {
     T result{};
     auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), result);
     if (ec != std::errc() || end != value.data() + value.size())
-        throw std::runtime_error("invalid integer: " + std::string(value));
+        throw std::runtime_error("invalid number: " + std::string(value));
     return result;
 }
 int main(int argc, char** argv) try {
@@ -21,7 +21,8 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc < 3) {
-        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision nvfp4|int8] [--mode "
+        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--scale 1.0..4.0] [--precision nvfp4|int8] "
+                     "[--mode "
                      "fast|reference] [--chunk 13] "
                      "[--tile 768] [--seed 42] [--models DIR] [--segment-frames N]\n"
                      "       seedvr2 inspect CHECKPOINT\n";
@@ -32,7 +33,11 @@ int main(int argc, char** argv) try {
         if (i + 1 == argc)
             throw std::runtime_error("missing option value");
         std::string_view key = argv[i], value = argv[i + 1];
-        if (key == "--precision") {
+        if (key == "--scale") {
+            opts.scale = number<double>(value);
+            if (!(opts.scale >= 1.0 && opts.scale <= 4.0))
+                throw std::runtime_error("scale must be in [1.0, 4.0]");
+        } else if (key == "--precision") {
             if (value != "int8" && value != "nvfp4")
                 throw std::runtime_error("unknown DiT precision");
             opts.nvfp4 = value == "nvfp4";
@@ -41,13 +46,13 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("unknown execution mode");
             opts.reference_mode = value == "reference";
         } else if (key == "--chunk")
-            opts.chunk = integer<int>(value);
+            opts.chunk = number<int>(value);
         else if (key == "--tile")
-            opts.tile = integer<int>(value);
+            opts.tile = number<int>(value);
         else if (key == "--seed")
-            opts.seed = integer<uint32_t>(value);
+            opts.seed = number<uint32_t>(value);
         else if (key == "--segment-frames") {
-            opts.segment_frames = integer<int>(value);
+            opts.segment_frames = number<int>(value);
             if (opts.segment_frames < 1)
                 throw std::runtime_error("segment-frames must be positive");
         } else if (key == "--models")

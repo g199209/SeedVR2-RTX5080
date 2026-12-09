@@ -1,4 +1,5 @@
 #pragma once
+#include "geometry.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -29,6 +30,7 @@ class VideoInput {
     ~VideoInput();
     void read(const std::function<void(const AVFrame&)>&,
               const std::function<void(AVPacket&)>& audio_packet = {});
+    ImageSize size{};
     AVFormatContext* format{};
     AVCodecContext* decoder{};
     AVBufferRef* device{};
@@ -36,7 +38,7 @@ class VideoInput {
 };
 class VideoOutput {
   public:
-    VideoOutput(const std::filesystem::path&, VideoInput&);
+    VideoOutput(const std::filesystem::path&, VideoInput&, ImageSize output);
     ~VideoOutput();
     Frame frame();
     void write(AVFrame*);

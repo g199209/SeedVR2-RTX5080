@@ -32,9 +32,10 @@ VideoInput::VideoInput(const std::filesystem::path& path) {
         audio = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, video, nullptr, 0);
         auto* stream = format->streams[video];
         auto* p = stream->codecpar;
-        if (p->codec_id != AV_CODEC_ID_H264 || p->width != 1344 || p->height != 768 ||
+        if (p->codec_id != AV_CODEC_ID_H264 || p->width <= 0 || p->height <= 0 ||
             (p->format != AV_PIX_FMT_NONE && p->format != AV_PIX_FMT_YUV420P))
-            throw std::runtime_error("input must be 1344x768 H.264 yuv420p");
+            throw std::runtime_error("input must be H.264 yuv420p with known dimensions");
+        size = {p->width, p->height};
         if (audio >= 0 && format->streams[audio]->codecpar->codec_id != AV_CODEC_ID_AAC)
             throw std::runtime_error("expected AAC audio");
         for (unsigned i = 0; i < format->nb_streams; ++i)
@@ -81,8 +82,8 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume,
     auto receive = [&] {
         int rc;
         while ((rc = avcodec_receive_frame(decoder, f.get())) >= 0) {
-            if (f->format != AV_PIX_FMT_CUDA || !f->hw_frames_ctx || f->width != 1344 ||
-                f->height != 768)
+            if (f->format != AV_PIX_FMT_CUDA || !f->hw_frames_ctx || f->width != size.width ||
+                f->height != size.height)
                 throw std::runtime_error("unexpected NVDEC frame");
             const auto* surfaces = reinterpret_cast<const AVHWFramesContext*>(f->hw_frames_ctx->data);
             if (surfaces->sw_format != AV_PIX_FMT_NV12)
@@ -114,7 +115,8 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume,
     if (previous == AV_NOPTS_VALUE)
         throw std::runtime_error("video has no frames");
 }
-VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in) : input(in) {
+VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in, ImageSize output)
+    : input(in) {
     try {
         avcheck(avformat_alloc_output_context2(&format, nullptr, "mp4", path.c_str()),
                 "create video muxer");
@@ -127,8 +129,8 @@ VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in) : in
         auto* src = in.format->streams[in.video];
         encoder->time_base = src->time_base;
         encoder->framerate = av_guess_frame_rate(in.format, src, nullptr);
-        encoder->width = 2688;
-        encoder->height = 1536;
+        encoder->width = output.width;
+        encoder->height = output.height;
         encoder->pix_fmt = AV_PIX_FMT_CUDA;
         encoder->max_b_frames = 0;
         encoder->sample_aspect_ratio = src->sample_aspect_ratio;
@@ -145,8 +147,8 @@ VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in) : in
         auto* frames = reinterpret_cast<AVHWFramesContext*>(encoder->hw_frames_ctx->data);
         frames->format = AV_PIX_FMT_CUDA;
         frames->sw_format = AV_PIX_FMT_NV12;
-        frames->width = 2688;
-        frames->height = 1536;
+        frames->width = output.width;
+        frames->height = output.height;
         avcheck(av_hwframe_ctx_init(encoder->hw_frames_ctx), "CUDA output surfaces");
         AVDictionary* options = nullptr;
         av_dict_set(&options, "preset", "p5", 0);

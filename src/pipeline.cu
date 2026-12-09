@@ -12,8 +12,7 @@
 #include <vector>
 namespace fs = std::filesystem;
 namespace {
-constexpr int H = 1536, W = 2688, LH = H / 8, LW = W / 8, overlap = 64;
-constexpr size_t frame_bytes = size_t(W) * H * 3;
+constexpr int overlap = 64;
 using Clock = std::chrono::steady_clock;
 class Timer {
     Clock::time_point last = Clock::now(), start = last;
@@ -96,25 +95,25 @@ __global__ void pixels_to_half(half* out, const uint8_t* src, int n) {
     if (i < n)
         out[i] = float(src[i]) * (2.f / 255) - 1.f;
 }
-Tensor tile_pixels(const uint8_t* ref, TransferRing& transfers, int start, int count, int frames,
-                   Tile a) {
+Tensor tile_pixels(const uint8_t* ref, ImageSize image, TransferRing& transfers, int start, int count,
+                   int frames, Tile a) {
     Tensor x(count, a.h, a.w, 3);
     Buffer bytes(x.size());
     size_t pitch = a.w * 3;
     size_t per = size_t(a.h) * pitch;
     for (int first = 0; first < count; first += 4) {
         int length = std::min(4, count - first);
-        transfers.upload(bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per,
-                         [&](uint8_t* dst) {
-                             for (int i = 0; i < length; ++i) {
-                                 size_t frame = std::min(start + first + i, frames - 1);
-                                 auto* src = ref + frame * frame_bytes + (a.y * W + a.x) * 3;
-                                 for (int y = 0; y < a.h; ++y) {
-                                     std::memcpy(dst, src + size_t(y) * W * 3, pitch);
-                                     dst += pitch;
-                                 }
-                             }
-                         });
+        transfers.upload(
+            bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per, [&](uint8_t* dst) {
+                for (int i = 0; i < length; ++i) {
+                    size_t frame = std::min(start + first + i, frames - 1);
+                    auto* src = ref + (frame * image.pixels() + size_t(a.y) * image.width + a.x) * 3;
+                    for (int y = 0; y < a.h; ++y) {
+                        std::memcpy(dst, src + size_t(y) * image.width * 3, pitch);
+                        dst += pitch;
+                    }
+                }
+            });
     }
     pixels_to_half<<<grid(x.size()), 256>>>(x.data(), bytes.as<uint8_t>(), x.size());
     return x;
@@ -160,10 +159,10 @@ __global__ void merge_chunks(half* dst, const half* src, int n, int plane, int f
 }
 Tensor tile_latent(const Tensor& latent, int f, Tile a, int count) {
     Tensor z(count, a.h / 8, a.w / 8, 16);
-    const half* src = latent.data() + ((size_t(f) * LH + a.y / 8) * LW + a.x / 8) * 16;
+    const half* src = latent.data() + ((size_t(f) * latent.h + a.y / 8) * latent.w + a.x / 8) * 16;
     for (int t = 0; t < count; ++t)
         GPU(cudaMemcpy2DAsync(z.data() + size_t(t) * z.h * z.w * 16, z.w * 32,
-                              src + size_t(t) * LH * LW * 16, LW * 32, z.w * 32, z.h,
+                              src + size_t(t) * latent.h * latent.w * 16, latent.w * 32, z.w * 32, z.h,
                               cudaMemcpyDeviceToDevice));
     return z;
 }
@@ -196,6 +195,8 @@ class Stream {
     VideoInput& input;
     const fs::path& destination;
     Timer& timer;
+    const FrameGeometry geometry;
+    const size_t frame_bytes;
     Weights vae_weights, dit_weights;
     Compute gpu;
     std::vector<Tile> tiles;
@@ -208,35 +209,36 @@ class Stream {
     int64_t written_frames = 0;
 
     Tensor encode(int frames, int latents, bool compact) {
-        Tensor result(latents, LH, LW, 16);
+        Tensor result(latents, geometry.output.height / 8, geometry.output.width / 8, 16);
+        const int latent_pixels = result.h * result.w;
         Vae vae(gpu, vae_weights, options.reference_mode, compact ? 0 : device->available());
-        TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4);
-        Buffer acc(result.size() * sizeof(float)), den(LH * LW * sizeof(float));
+        TransferRing transfers(size_t(tiles.front().w) * tiles.front().h * 3 * 4);
+        Buffer acc(result.size() * sizeof(float)), den(latent_pixels * sizeof(float));
         GPU(cudaMemsetAsync(acc.storage.get(), 0, result.size() * sizeof(float)));
-        GPU(cudaMemsetAsync(den.storage.get(), 0, LH * LW * sizeof(float)));
+        GPU(cudaMemsetAsync(den.storage.get(), 0, latent_pixels * sizeof(float)));
         for (auto a : tiles) {
             device->verify();
             Tile small{a.y / 8, a.x / 8, a.h / 8, a.w / 8, 0};
             int batch = vae.latent_batch_limit(a.h, a.w);
             for (int f = 0; f < latents;) {
                 int length = f ? std::min(batch, latents - f) : 1;
-                auto x = tile_pixels(resized.get(), transfers, f ? 4 * f - 3 : 0, f ? 4 * length : 1,
-                                     frames, a);
+                auto x = tile_pixels(resized.get(), geometry.output, transfers, f ? 4 * f - 3 : 0,
+                                     f ? 4 * length : 1, frames, a);
                 auto z = vae.encode(x, f == 0);
-                blend<<<grid(z.size()), 256>>>(acc.as<float>() + size_t(f) * LH * LW * 16,
-                                               den.as<float>(), z.data(), length, small, LH, LW, 16, 8,
-                                               f == 0);
+                blend<<<grid(z.size()), 256>>>(acc.as<float>() + size_t(f) * latent_pixels * 16,
+                                               den.as<float>(), z.data(), length, small, result.h,
+                                               result.w, 16, 8, f == 0);
                 f += length;
             }
         }
         finish_blend<<<grid(result.size()), 256>>>(result.data(), acc.as<float>(), den.as<float>(),
-                                                   LH * LW, 16, result.size());
+                                                   latent_pixels, 16, result.size());
         return result;
     }
     Tensor denoise(const Tensor& encoded, bool compact) {
         int chunk = (options.chunk - 1) / 4 + 1, ov = std::min(2, chunk - 1);
-        Tensor merged(encoded.t, LH, LW, 16);
-        Dit model(gpu, dit_weights, size_t(std::min(chunk, encoded.t)) * LH * LW / 4,
+        Tensor merged(encoded.t, encoded.h, encoded.w, 16);
+        Dit model(gpu, dit_weights, size_t(std::min(chunk, encoded.t)) * encoded.h * encoded.w / 4,
                   compact ? 0 : device->available());
         std::map<int, Noise> noise;
         for (int f = 0; f < encoded.t; f += chunk - ov) {
@@ -244,10 +246,11 @@ class Stream {
             int length = std::min(chunk, encoded.t - f);
             auto& sample = noise[length];
             if (!sample.samples.storage)
-                sample = normal_noise(length, LH, LW, options.seed);
+                sample = normal_noise(length, encoded.h, encoded.w, options.seed);
             auto out = model.denoise(encoded.frame_slice(f, length), sample);
             auto target = merged.frame_slice(f, length);
-            merge_chunks<<<grid(out.size()), 256>>>(target.data(), out.data(), out.size(), LH * LW * 16,
+            merge_chunks<<<grid(out.size()), 256>>>(target.data(), out.data(), out.size(),
+                                                    encoded.h * encoded.w * 16,
                                                     f ? std::min(ov, length) : 0);
             if (f + length == encoded.t)
                 break;
@@ -256,7 +259,7 @@ class Stream {
     }
     void decode(const Tensor& merged, int frames, half* decoded, bool compact, size_t& next_tile) {
         Vae vae(gpu, vae_weights, options.reference_mode, compact ? 0 : device->available());
-        TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
+        TransferRing transfers(size_t(tiles.front().w) * tiles.front().h * 3 * 4 * sizeof(half));
         for (; next_tile < tiles.size(); ++next_tile) {
             device->verify();
             const auto a = tiles[next_tile];
@@ -278,14 +281,15 @@ class Stream {
         }
     }
     void write(VideoOutput& output, const half* tiles_out, int frames) {
+        const auto size = geometry.output;
         size_t features_bytes = tile_elements * sizeof(half);
         Buffer stage(features_bytes + frame_bytes);
         TransferRing transfers(features_bytes + frame_bytes);
         Buffer ref;
         ref.storage = std::shared_ptr<void>(stage.storage, stage.as<uint8_t>() + features_bytes);
-        Buffer acc(frame_bytes * 4), den(size_t(H) * W * 4);
-        GPU(cudaMemsetAsync(den.storage.get(), 0, size_t(H) * W * 4));
-        Tensor decoded(1, H, W, 3);
+        Buffer acc(frame_bytes * 4), den(size.pixels() * 4);
+        GPU(cudaMemsetAsync(den.storage.get(), 0, size.pixels() * 4));
+        Tensor decoded(1, size.height, size.width, 3);
         for (int f = 0; f < frames; ++f) {
             GPU(cudaMemsetAsync(acc.storage.get(), 0, frame_bytes * 4));
             if (f % 16 == 0)
@@ -302,12 +306,12 @@ class Stream {
             auto* data = stage.as<half>();
             for (auto a : tiles) {
                 size_t elements = size_t(a.h) * a.w * 3;
-                blend<<<grid(elements), 256>>>(acc.as<float>(), den.as<float>(), data, 1, a, H, W, 3,
-                                               overlap, !f);
+                blend<<<grid(elements), 256>>>(acc.as<float>(), den.as<float>(), data, 1, a,
+                                               size.height, size.width, 3, overlap, !f);
                 data += elements;
             }
             finish_blend<<<grid(frame_bytes), 256>>>(decoded.data(), acc.as<float>(), den.as<float>(),
-                                                     H * W, 3, frame_bytes);
+                                                     size.pixels(), 3, frame_bytes);
             auto rgb = lab_transfer(gpu, decoded, ref);
             auto surface = output.frame();
             surface->pts = timing[f].pts;
@@ -324,7 +328,7 @@ class Stream {
                                             vae_weights.mapped_bytes() + dit_weights.mapped_bytes(),
                                             workspace_per_frame, options.chunk, options.segment_frames);
         device.emplace(usage);
-        // One demand-paged allocation avoids retaining individual 12 MiB frames in malloc arenas.
+        // Release the entire RGB slab when the segment is complete.
         resized = std::make_unique_for_overwrite<uint8_t[]>(size_t(capacity) * frame_bytes);
         timing.reserve(capacity);
         std::cerr << "segment capacity=" << capacity
@@ -383,13 +387,15 @@ class Stream {
     Stream(const Options& opts, const DeviceUsage& usage, VideoInput& in, const fs::path& dst,
            Timer& clock)
         : options(opts), usage(usage), input(in), destination(dst), timer(clock),
-          vae_weights(opts.models / vae_name),
+          geometry(FrameGeometry::scaled(in.size, opts.scale)),
+          frame_bytes(geometry.output.pixels() * 3), vae_weights(opts.models / vae_name),
           dit_weights(opts.models / (opts.nvfp4 ? fp4_name : int8_name)) {
         validate_vae_schema(vae_weights);
         validate_dit_schema(dit_weights, opts.nvfp4);
-        for (int y = 0; y < H; y += opts.tile - overlap)
-            for (int x = 0; x < W; x += opts.tile - overlap) {
-                Tile a{y, x, std::min(opts.tile, H - y), std::min(opts.tile, W - x), tile_elements};
+        for (int y = 0; y < geometry.output.height; y += opts.tile - overlap)
+            for (int x = 0; x < geometry.output.width; x += opts.tile - overlap) {
+                Tile a{y, x, std::min(opts.tile, geometry.output.height - y),
+                       std::min(opts.tile, geometry.output.width - x), tile_elements};
                 if ((y && a.h <= overlap) || (x && a.w <= overlap))
                     continue;
                 tiles.push_back(a);
@@ -397,11 +403,15 @@ class Stream {
             }
     }
     void run() {
-        VideoOutput output(destination, input);
+        VideoOutput output(destination, input, geometry.output);
         auto* parameters = input.format->streams[input.video]->codecpar;
         workspace_per_frame = frame_bytes + tile_elements * sizeof(half);
         std::cerr << "host_RSS_budget_MiB=16384 device_used_budget_MiB=14336 tiles=" << tiles.size()
-                  << " precision=" << (options.nvfp4 ? "nvfp4" : "int8") << '\n';
+                  << " input=" << input.size.width << 'x' << input.size.height
+                  << " scale=" << options.scale << " content=" << geometry.content.width << 'x'
+                  << geometry.content.height << " output=" << geometry.output.width << 'x'
+                  << geometry.output.height << " precision=" << (options.nvfp4 ? "nvfp4" : "int8")
+                  << '\n';
         input.read(
             [&](const AVFrame& frame) {
                 if (timing.empty())
@@ -409,7 +419,7 @@ class Stream {
                 if (timing.size() % 16 == 0)
                     device->verify();
                 {
-                    auto rgb = resize_frame(frame, color_matrix(parameters, &frame),
+                    auto rgb = resize_frame(frame, geometry, color_matrix(parameters, &frame),
                                             options.reference_mode ? ChromaFilter::bicubic
                                                                    : ChromaFilter::bilinear);
                     GPU(cudaMemcpy(resized.get() + timing.size() * frame_bytes, rgb.storage.get(),
