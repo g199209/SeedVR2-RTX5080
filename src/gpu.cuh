@@ -4,6 +4,16 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 using Brain = __nv_bfloat16;
+struct alignas(16) HalfVector {
+    half2 pair[4];
+    __device__ HalfVector operator+(const HalfVector& other) const {
+        HalfVector result;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            result.pair[i] = __hadd2(pair[i], other.pair[i]);
+        return result;
+    }
+};
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cudnn.h>

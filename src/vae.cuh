@@ -20,7 +20,8 @@ class Vae {
     DeviceWeights weights;
     std::map<std::string, Tensor> tails;
     std::map<std::array<int, 10>, std::unique_ptr<ConvPlan>> plans;
-    Tensor conv(const Tensor&, const std::string&, int stride_t = 1, int stride_s = 1);
+    Tensor conv(const Tensor&, const std::string&, int stride_t = 1, int stride_s = 1,
+                bool defer_bias = false);
     Tensor resnet(const Tensor&, const std::string&, const Buffer& before = {},
                   Buffer* after = nullptr);
     Tensor resnets(Tensor, const std::string& block, int count);

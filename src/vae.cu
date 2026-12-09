@@ -64,7 +64,7 @@ __global__ void pad_input(half* dst, const half* x, const half* tail, int halo, 
     int frame = tt < halo ? (tail ? tt : 0) : tt - halo;
     dst[i] = src[((size_t(frame) * h + yy) * w + xx) * c + ch];
 }
-Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss) {
+Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss, bool defer_bias) {
     const auto& dims = weights.file[key + ".weight"].shape;
     int out = dims.at(0), kt = dims.at(2), ks = dims.at(3);
     if (x.c != dims[1])
@@ -133,7 +133,7 @@ Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss) {
              (padded.w + 2 * pad - ks) / ss + 1, out);
     auto filter = weights.filter(key + ".weight");
     auto bias = weights.get(key + ".bias");
-    if (fast_conv(padded, filter.as<half>(), bias.as<half>(), y, kt, ks, st, ss, pad))
+    if (!defer_bias && fast_conv(padded, filter.as<half>(), bias.as<half>(), y, kt, ks, st, ss, pad))
         return y;
     auto& plan = plans[cfg];
     if (!plan)
@@ -142,7 +142,8 @@ Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss) {
     GPU(cudnnConvolutionForward(
         gpu.dnn, &one, plan->input, padded.data(), plan->filter, filter.storage.get(), plan->conv,
         plan->perf.algo, gpu.work.storage.get(), plan->perf.memory, &zero, plan->output, y.data()));
-    bias_add(y, bias.as<half>());
+    if (!defer_bias)
+        bias_add(y, bias.as<half>());
     return y;
 }
 Tensor Vae::resnet(const Tensor& x, const std::string& key, const Buffer& before, Buffer* after) {
@@ -211,8 +212,8 @@ Tensor Vae::encode(const Tensor& pixels, bool first) {
     slice_channels<<<grid(out.size()), 256>>>(out.data(), a.data(), a.c, out.size(), 0.9152f);
     return out;
 }
-__global__ void shuffle_up(uint4* out, const uint4* in, int t, int h, int w, int c, int ratio,
-                           bool first) {
+__global__ void shuffle_up(HalfVector* out, const HalfVector* in, const HalfVector* bias, int t, int h,
+                           int w, int c, int ratio, bool first) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i >= size_t(t) * h * w * c)
         return;
@@ -220,22 +221,27 @@ __global__ void shuffle_up(uint4* out, const uint4* in, int t, int h, int w, int
     int adj = ft + (first && ft > 0 ? ratio - 1 : 0);
     int phase = ((y % 2) * 2 + x % 2) * ratio + adj % ratio;
     out[i] =
-        in[(((size_t(adj / ratio) * (h / 2) + y / 2) * (w / 2) + x / 2) * 4 * ratio + phase) * c + ch];
+        in[(((size_t(adj / ratio) * (h / 2) + y / 2) * (w / 2) + x / 2) * 4 * ratio + phase) * c + ch] +
+        bias[phase * c + ch];
 }
 Tensor Vae::expand(const Tensor& x, const std::string& key, int ratio, bool first) {
-    Tensor wide = conv(x, key + ".upscale_conv");
+    Tensor wide = conv(x, key + ".upscale_conv", 1, 1, true);
+    auto bias = weights.get(key + ".upscale_conv.bias");
     Tensor up(x.t * ratio - (first ? ratio - 1 : 0), 2 * x.h, 2 * x.w, x.c);
-    shuffle_up<<<grid(up.size() / 8), 256>>>(up.buf.as<uint4>(), wide.buf.as<uint4>(), up.t, up.h, up.w,
-                                             up.c / 8, ratio, first);
+    shuffle_up<<<grid(up.size() / 8), 256>>>(up.buf.as<HalfVector>(), wide.buf.as<HalfVector>(),
+                                             bias.as<HalfVector>(), up.t, up.h, up.w, up.c / 8, ratio,
+                                             first);
     wide = {};
     return conv(up, key + ".conv");
 }
-__global__ void expand_phase(uint4* dst, const uint4* src, int h, int w, int c, int ratio, int phase) {
+__global__ void expand_phase(HalfVector* dst, const HalfVector* src, const HalfVector* bias, int h,
+                             int w, int c, int ratio, int phase) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < h * w * c) {
         int row = i / (w * c), col = i / c % w;
         int lane = ((row % 2) * 2 + col % 2) * ratio + phase;
-        dst[i] = src[(((row / 2) * (w / 2) + col / 2) * 4 * ratio + lane) * c + i % c];
+        dst[i] = src[(((row / 2) * (w / 2) + col / 2) * 4 * ratio + lane) * c + i % c] +
+                 bias[lane * c + i % c];
     }
 }
 void Vae::decode_frame(Tensor x, int stage, bool first,
@@ -249,13 +255,15 @@ void Vae::decode_frame(Tensor x, int stage, bool first,
         return;
     }
     auto up = key + ".upsamplers.0";
-    auto wide = conv(x, up + ".upscale_conv");
+    auto wide = conv(x, up + ".upscale_conv", 1, 1, true);
+    auto bias = weights.get(up + ".upscale_conv.bias");
     int ratio = stage < 2 ? 2 : 1, count = first ? 1 : ratio, c = x.c, h = x.h * 2, w = x.w * 2;
     x = {};
     for (int phase = 0; phase < count; ++phase) {
         Tensor shuffled(1, h, w, c);
-        expand_phase<<<grid(shuffled.size() / 8), 256>>>(shuffled.buf.as<uint4>(), wide.buf.as<uint4>(),
-                                                         h, w, c / 8, ratio, phase);
+        expand_phase<<<grid(shuffled.size() / 8), 256>>>(
+            shuffled.buf.as<HalfVector>(), wide.buf.as<HalfVector>(), bias.as<HalfVector>(), h, w,
+            c / 8, ratio, phase);
         auto frame = conv(shuffled, up + ".conv");
         shuffled = {};
         decode_frame(std::move(frame), stage + 1, first && phase == 0, emit);

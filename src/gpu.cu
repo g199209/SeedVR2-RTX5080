@@ -107,18 +107,10 @@ template <class T> __global__ void add_values(T* dst, const T* src, size_t n, in
     if (i < n)
         dst[i] = __hadd(dst[i], src[period ? i % period : i]);
 }
-struct alignas(16) HalfVector {
-    half2 pair[4];
-};
 __global__ void add_vectors(HalfVector* dst, const HalfVector* src, size_t count) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) {
-        auto a = dst[i], b = src[i];
-#pragma unroll
-        for (int j = 0; j < 4; ++j)
-            a.pair[j] = __hadd2(a.pair[j], b.pair[j]);
-        dst[i] = a;
-    }
+    if (i < count)
+        dst[i] = dst[i] + src[i];
 }
 void add(Tensor& x, const Tensor& y) {
     if (x.size() != y.size())
