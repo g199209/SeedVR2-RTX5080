@@ -223,21 +223,39 @@ Tensor attention(Compute& g, const Tensor& q, const Tensor& k, const Tensor& v, 
     }
     return y;
 }
-__global__ void group_stats(const half* x, float2* partial, int pixels, int c, int tiles) {
-    int group = blockIdx.y, frame = blockIdx.z, per = c / 32;
-    int base = blockIdx.x * 256 * 8;
-    float sum = 0, sq = 0;
-    for (int elem = base + threadIdx.x; elem < min(base + 2048, pixels * per); elem += 256) {
-        float f = __half2float(x[(size_t(frame) * pixels + elem / per) * c + group * per + elem % per]);
-        sum += f;
-        sq += f * f;
+// NHWC: a warp consumes every group of a pixel in one contiguous transaction sequence.
+template <int G> struct alignas(G >= 8 ? 16 : 8) ChannelGroup {
+    half value[G];
+};
+template <int G>
+__global__ void group_stats(const ChannelGroup<G>* x, float2* partial, int pixels, int tiles) {
+    int group = threadIdx.x % 32, warp = threadIdx.x / 32, frame = blockIdx.y;
+    constexpr int block_pixels = 128;
+    float sum = 0, squared = 0;
+    for (int px = warp; px < block_pixels; px += 8) {
+        int index = blockIdx.x * block_pixels + px;
+        if (index < pixels) {
+            auto values = x[(size_t(frame) * pixels + index) * 32 + group];
+#pragma unroll
+            for (int c = 0; c < G; ++c) {
+                float v = float(values.value[c]);
+                sum += v;
+                squared += v * v;
+            }
+        }
     }
-    __shared__ Reduce::TempStorage tmp;
-    float a = Reduce(tmp).Sum(sum);
+    __shared__ float2 parts[8][32];
+    parts[warp][group] = make_float2(sum, squared);
     __syncthreads();
-    float b = Reduce(tmp).Sum(sq);
-    if (!threadIdx.x)
-        partial[(frame * 32 + group) * tiles + blockIdx.x] = make_float2(a, b);
+    if (!warp) {
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            auto v = parts[j][group];
+            sum += v.x;
+            squared += v.y;
+        }
+        partial[(frame * 32 + group) * tiles + blockIdx.x] = make_float2(sum, squared);
+    }
 }
 __global__ void finalize_stats(const float2* partial, float2* stats, int tiles, int n) {
     float s = 0, ss = 0;
@@ -255,24 +273,48 @@ __global__ void finalize_stats(const float2* partial, float2* stats, int tiles, 
         stats[blockIdx.x] = make_float2(mu, rsqrtf(fmaxf(0.f, b / n - mu * mu) + 1e-6f));
     }
 }
-__global__ void normalize(half* y, const half* x, const half* w, const half* b, const float2* stats,
-                          int pixels, int c, size_t n, bool silu) {
+template <int G>
+__global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const ChannelGroup<G>* w,
+                          const ChannelGroup<G>* bias, const float2* stats, int pixels, bool silu) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
-    if (i >= n)
+    if (i >= size_t(pixels) * 32)
         return;
-    int channel = i % c;
-    auto p = stats[(i / (size_t(pixels) * c)) * 32 + channel / (c / 32)];
-    float f = (float(x[i]) - p.x) * p.y * float(w[channel]) + float(b[channel]);
-    y[i] = silu ? f / (1.f + expf(-f)) : f;
+    int group = i % 32;
+    size_t offset = size_t(blockIdx.y) * pixels * 32 + i;
+    auto p = stats[blockIdx.y * 32 + group];
+    auto v = x[offset], scale = w[group], b = bias[group];
+#pragma unroll
+    for (int c = 0; c < G; ++c) {
+        float f = (float(v.value[c]) - p.x) * p.y * float(scale.value[c]) + float(b.value[c]);
+        v.value[c] = silu ? f / (1.f + expf(-f)) : f;
+    }
+    y[offset] = v;
 }
 Tensor group_norm(DeviceWeights& weights, const Tensor& x, const std::string& key, bool silu) {
-    int pixels = x.h * x.w, n = pixels * (x.c / 32), tiles = (n + 2047) / 2048;
+    int pixels = x.h * x.w, tiles = (pixels + 127) / 128;
     Buffer partial(size_t(x.t) * 32 * tiles * sizeof(float2)), stats(x.t * 32 * sizeof(float2));
     Tensor y(x.t, x.h, x.w, x.c);
-    group_stats<<<dim3(tiles, 32, x.t), 256>>>(x.data(), partial.as<float2>(), pixels, x.c, tiles);
-    finalize_stats<<<x.t * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles, n);
-    normalize<<<grid(x.size()), 256>>>(y.data(), x.data(), weights.get(key + ".weight").as<half>(),
-                                       weights.get(key + ".bias").as<half>(), stats.as<float2>(),
-                                       pixels, x.c, x.size(), silu);
+    auto run = [&]<int G>() {
+        using Pack = ChannelGroup<G>;
+        group_stats<G>
+            <<<dim3(tiles, x.t), 256>>>(x.buf.as<Pack>(), partial.as<float2>(), pixels, tiles);
+        finalize_stats<<<x.t * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles, pixels * G);
+        normalize<G><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
+            y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
+            weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu);
+    };
+    switch (x.c) {
+    case 128:
+        run.template operator()<4>();
+        break;
+    case 256:
+        run.template operator()<8>();
+        break;
+    case 512:
+        run.template operator()<16>();
+        break;
+    default:
+        throw std::runtime_error("unexpected VAE norm width");
+    }
     return y;
 }

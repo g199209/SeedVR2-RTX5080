@@ -7,54 +7,99 @@ using Reduce = cub::BlockReduce<float, 256>;
 
 // Each CTA rotates and quantizes one token. Keep the FP32 rotated row
 // in shared memory so that the token-scale reduction never spills it to VRAM.
+struct alignas(8) Brain4 {
+    Brain x[4];
+};
+__device__ __forceinline__ float signed_sum4(float a, float b, float c, float d, int digit) {
+    return .5f * ((((digit == 3 ? -a : a) + (digit == 2 ? -b : b)) + (digit == 1 ? -c : c)) +
+                  (digit == 0 ? -d : d));
+}
 __global__ void pack_int8(const Brain* input, int8_t* packed, float* scales, int k) {
-    extern __shared__ float rotated[];
-    int lane = threadIdx.x;
+    extern __shared__ Brain4 rotated[];
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     size_t row = size_t(blockIdx.x) * k;
+    const auto* vectors = reinterpret_cast<const Brain4*>(input + row);
     float maximum = 0;
-    for (int start = 0; start < k; start += 256) {
-        float value = float(input[row + start + lane]);
-        for (int stride = 1; stride <= 64; stride *= 4) {
-            int digit = (lane / stride) % 4, base = lane - digit * stride;
-            float accum = 0;
-            if (stride <= 4) {
-                for (int j = 0; j < 4; ++j) {
-                    float term = __shfl_sync(0xffffffff, value, (base + j * stride) % 32);
-                    accum += (j == 3 - digit ? -term : term);
-                }
-            } else {
-                rotated[start + lane] = value;
-                __syncthreads();
-                for (int j = 0; j < 4; ++j) {
-                    float term = rotated[start + base + j * stride];
-                    accum += (j == 3 - digit ? -term : term);
-                }
-                __syncthreads();
-            }
-            value = .5f * accum;
+    for (int group = warp; group < k / 256; group += 8) {
+        float vals[2][4];
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            auto raw = vectors[group * 64 + part * 32 + lane];
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                vals[part][q] =
+                    signed_sum4(float(raw.x[0]), float(raw.x[1]), float(raw.x[2]), float(raw.x[3]), q);
         }
-        rotated[start + lane] = value;
-        maximum = fmaxf(maximum, fabsf(value));
+#pragma unroll
+        for (int stride = 1; stride <= 4; stride *= 4) {
+            int digit = (lane / stride) % 4, base = lane - digit * stride;
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float v = vals[part][q];
+                    vals[part][q] = signed_sum4(__shfl_sync(0xffffffff, v, base),
+                                                __shfl_sync(0xffffffff, v, base + stride),
+                                                __shfl_sync(0xffffffff, v, base + 2 * stride),
+                                                __shfl_sync(0xffffffff, v, base + 3 * stride), digit);
+                }
+            }
+        }
+        Brain4 result[2];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            int lo = lane & 15;
+            float a = __shfl_sync(0xffffffff, vals[0][q], lo),
+                  b = __shfl_sync(0xffffffff, vals[0][q], lo + 16),
+                  c = __shfl_sync(0xffffffff, vals[1][q], lo),
+                  d = __shfl_sync(0xffffffff, vals[1][q], lo + 16);
+#pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                float v = signed_sum4(a, b, c, d, lane / 16 + 2 * part);
+                result[part].x[q] = v;
+                maximum = fmaxf(maximum, fabsf(v));
+            }
+        }
+        rotated[group * 64 + lane] = result[0];
+        rotated[group * 64 + 32 + lane] = result[1];
     }
-    __shared__ Reduce::TempStorage tmp;
+    __shared__ Reduce::TempStorage temp;
     __shared__ float inv;
-    float peak = Reduce(tmp).Reduce(maximum, cuda::maximum<>{});
-    if (!lane) {
-        float scale = fmaxf(peak * (1.f / 127), 1e-30f);
+    float peak = Reduce(temp).Reduce(maximum, cuda::maximum<>{});
+    if (!threadIdx.x) {
+        float scale = fmaxf(peak * (1.f / 127), 1.e-30f);
         scales[blockIdx.x] = scale;
         inv = 1.f / float(Brain(scale));
     }
     __syncthreads();
-    for (int i = lane; i < k; i += 256) {
-        float scaled = float(Brain(float(Brain(rotated[i])) * inv));
-        packed[row + i] = min(127, max(-128, __float2int_rn(scaled)));
+    for (int i = threadIdx.x; i < k / 4; i += 256) {
+        auto v = rotated[i];
+        unsigned bytes = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float f = float(Brain(float(v.x[j]) * inv));
+            bytes |= (unsigned(min(127, max(-128, __float2int_rn(f)))) & 255u) << (j * 8);
+        }
+        reinterpret_cast<unsigned*>(packed + row)[i] = bytes;
     }
 }
-__global__ void scale_i32(const int* x, Brain* out, const float* a, const float* b, const Brain* bias,
-                          int n, int count) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < count)
-        out[i] = float(x[i]) * a[i / n] * b[i % n] + (bias ? float(bias[i % n]) : 0);
+__global__ void scale_i32(const int* acc, Brain* out, const float* a, const float* w, const Brain* bias,
+                          int n) {
+    int row = blockIdx.y, c4 = blockIdx.x * 128 + threadIdx.x;
+    if (c4 >= n / 4)
+        return;
+    size_t idx = size_t(row) * (n / 4) + c4;
+    auto v = reinterpret_cast<const int4*>(acc)[idx];
+    auto b = reinterpret_cast<const float4*>(w)[c4];
+    float s = a[row];
+    Brain4 q{};
+    if (bias)
+        q = reinterpret_cast<const Brain4*>(bias)[c4];
+    q.x[0] = float(v.x) * s * b.x + float(q.x[0]);
+    q.x[1] = float(v.y) * s * b.y + float(q.x[1]);
+    q.x[2] = float(v.z) * s * b.z + float(q.x[2]);
+    q.x[3] = float(v.w) * s * b.w + float(q.x[3]);
+    reinterpret_cast<Brain4*>(out)[idx] = q;
 }
 static Tensor int8_linear(Compute& g, DeviceWeights& weights, const Tensor& x, const std::string& key) {
     const auto& w = weights.file[key + ".weight"];
@@ -67,13 +112,7 @@ static Tensor int8_linear(Compute& g, DeviceWeights& weights, const Tensor& x, c
     for (int start = 0; start < m; start += 8192) {
         int count = std::min(8192, m - start), pad = (count + 3) / 4 * 4;
         Buffer qx(size_t(pad) * k), scales(size_t(count) * 4), acc(size_t(pad) * n * 4);
-        static bool configured = []() {
-            GPU(cudaFuncSetAttribute(pack_int8, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     12288 * int(sizeof(float))));
-            return true;
-        }();
-        (void)configured;
-        pack_int8<<<count, 256, k * sizeof(float)>>>(x.bf() + size_t(start) * k, qx.as<int8_t>(),
+        pack_int8<<<count, 256, k * sizeof(Brain)>>>(x.bf() + size_t(start) * k, qx.as<int8_t>(),
                                                      scales.as<float>(), k);
         if (pad > count)
             GPU(cudaMemsetAsync(qx.as<int8_t>() + size_t(count) * k, 0, size_t(pad - count) * k));
@@ -84,9 +123,9 @@ static Tensor int8_linear(Compute& g, DeviceWeights& weights, const Tensor& x, c
                          CUBLAS_GEMM_DEFAULT));
         const Brain* bias =
             weights.file.contains(key + ".bias") ? weights.get(key + ".bias").as<Brain>() : nullptr;
-        scale_i32<<<grid(size_t(count) * n), 256>>>(
+        scale_i32<<<dim3((n + 511) / 512, count), 128>>>(
             acc.as<int>(), y.bf() + size_t(start) * n, scales.as<float>(),
-            weights.get(key + ".weight_scale").as<float>(), bias, n, count * n);
+            weights.get(key + ".weight_scale").as<float>(), bias, n);
     }
     return y;
 }
