@@ -4,7 +4,7 @@
 struct Options {
     std::filesystem::path input, output, models;
     bool nvfp4 = true;
-    bool reference_vae = false;
+    bool reference_mode = false;
     int chunk = 13, tile = 768;
     uint32_t seed = 42;
 };

@@ -1,5 +1,8 @@
 #include "image.cuh"
 #include <algorithm>
+extern "C" {
+#include <libavutil/pixdesc.h>
+}
 #include <cub/device/device_radix_sort.cuh>
 namespace {
 constexpr int IW = 1344, IH = 768, W = 2688, H = 1536, N = W * H;
@@ -9,9 +12,8 @@ __device__ float unit(float v) {
 __device__ unsigned char byte(float x) {
     return static_cast<unsigned char>(fminf(255.f, fmaxf(0.f, floorf(x + .5f))));
 }
-// H.264 4:2:0 uses left-sited chroma. Match libswscale's bicubic
-// reconstruction before the RGB8 truncation performed by the reference resize.
-__device__ float2 chroma_at(const uint8_t* uv, int pitch, int x, int y) {
+// Original native chroma reconstruction, retained for reference-mode parity.
+__device__ float2 bicubic_chroma(const uint8_t* uv, int pitch, int x, int y) {
     int baseY = y / 2 - (y % 2 == 0 ? 2 : 1), baseX = x / 2;
     constexpr float vertical[4] = {-.084375f, .871875f, .240625f, -.028125f};
     constexpr float horizontal[4] = {-.075f, .575f, .575f, -.075f};
@@ -32,13 +34,46 @@ __device__ float2 chroma_at(const uint8_t* uv, int pitch, int x, int y) {
     }
     return result;
 }
+// PyAV VideoFrame.to_ndarray uses the libswscale bilinear reformatter.
+__device__ float2 bilinear_chroma(const uint8_t* uv, int pitch, int x, int y) {
+    int col = x / 2, next = min(col + (x & 1), IW / 2 - 1);
+    int row = y / 2 - ((y & 1) == 0), upper = max(row, 0), lower = min(row + 1, IH / 2 - 1);
+    auto top = uv + upper * pitch, bottom = uv + lower * pitch;
+    float fy = (y & 1) ? .25f : .75f;
+    float u = .5f * (float(top[2 * col]) + top[2 * next]) - 128.f;
+    float v = .5f * (float(top[2 * col + 1]) + top[2 * next + 1]) - 128.f;
+    float u1 = .5f * (float(bottom[2 * col]) + bottom[2 * next]) - 128.f;
+    float v1 = .5f * (float(bottom[2 * col + 1]) + bottom[2 * next + 1]) - 128.f;
+    return make_float2(u + (u1 - u) * fy, v + (v1 - v) * fy);
+}
+__device__ float2 sited_chroma(const uint8_t* uv, int pitch, int x, int y, float2 offset) {
+    float cx = .5f * x - offset.x, cy = .5f * y - offset.y;
+    int left = __float2int_rd(cx), top = __float2int_rd(cy);
+    float fx = cx - left, fy = cy - top;
+    int x0 = 2 * min(IW / 2 - 1, max(left, 0)), x1 = 2 * min(IW / 2 - 1, max(left + 1, 0));
+    auto* a = uv + min(IH / 2 - 1, max(top, 0)) * pitch;
+    auto* b = uv + min(IH / 2 - 1, max(top + 1, 0)) * pitch;
+    auto sample = [&](int channel) {
+        float above = float(a[x0 + channel]) + fx * (float(a[x1 + channel]) - a[x0 + channel]);
+        float below = float(b[x0 + channel]) + fx * (float(b[x1 + channel]) - b[x0 + channel]);
+        return above + fy * (below - above) - 128.f;
+    };
+    return make_float2(sample(0), sample(1));
+}
+template <ChromaFilter Filter, bool Left>
 __global__ void convert_rgb(const uint8_t* y, const uint8_t* uv, int py, int pu, uint8_t* dst,
-                            ColorMatrix m) {
+                            ColorMatrix m, float2 offset) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= IW * IH)
         return;
     int x = i % IW, j = i / IW;
-    auto chroma = chroma_at(uv, pu, x, j);
+    float2 chroma;
+    if constexpr (Filter == ChromaFilter::bicubic)
+        chroma = bicubic_chroma(uv, pu, x, j);
+    else if constexpr (Left)
+        chroma = bilinear_chroma(uv, pu, x, j);
+    else
+        chroma = sited_chroma(uv, pu, x, j, offset);
     float l = (float(y[j * py + x]) - (m.full ? 0 : 16)) / (m.full ? 255.f : 219.f);
     float u = chroma.x / (m.full ? 255.f : 224.f), v = chroma.y / (m.full ? 255.f : 224.f);
     float r = l + (2 - 2 * m.kr) * v, b = l + (2 - 2 * m.kb) * u,
@@ -172,15 +207,30 @@ __global__ void lab_rgb(const float* lab, uint8_t* rgb) {
 } // namespace
 ColorMatrix color_matrix(const AVCodecParameters* p) {
     if (p->color_space == AVCOL_SPC_BT709)
-        return {.2126f, .0722f, p->color_range == AVCOL_RANGE_JPEG};
+        return {.2126f, .0722f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
     if (p->color_space == AVCOL_SPC_BT2020_NCL)
-        return {.2627f, .0593f, p->color_range == AVCOL_RANGE_JPEG};
-    return {.299f, .114f, p->color_range == AVCOL_RANGE_JPEG};
+        return {.2627f, .0593f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
+    return {.299f, .114f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
 }
-Buffer resize_frame(const AVFrame& f, ColorMatrix matrix) {
+Buffer resize_frame(const AVFrame& f, ColorMatrix matrix, ChromaFilter filter) {
     Buffer rgb(IW * IH * 3), horizontal(W * IH * 3), output(N * 3);
-    convert_rgb<<<grid(IW * IH), 256>>>(f.data[0], f.data[1], f.linesize[0], f.linesize[1],
-                                        rgb.as<uint8_t>(), matrix);
+    auto location =
+        f.chroma_location == AVCHROMA_LOC_UNSPECIFIED ? matrix.chroma_location : f.chroma_location;
+    int xpos = 0, ypos = 128;
+    if (location != AVCHROMA_LOC_UNSPECIFIED &&
+        av_chroma_location_enum_to_pos(&xpos, &ypos, location) < 0)
+        throw std::runtime_error("invalid input chroma location");
+    auto convert = [&]<ChromaFilter F, bool Left = true>() {
+        convert_rgb<F, Left><<<grid(IW * IH), 256>>>(f.data[0], f.data[1], f.linesize[0], f.linesize[1],
+                                                     rgb.as<uint8_t>(), matrix,
+                                                     make_float2(xpos / 512.f, ypos / 512.f));
+    };
+    if (filter == ChromaFilter::bicubic)
+        convert.template operator()<ChromaFilter::bicubic>();
+    else if (xpos == 0 && ypos == 128)
+        convert.template operator()<ChromaFilter::bilinear>();
+    else
+        convert.template operator()<ChromaFilter::bilinear, false>();
     resize_axis<false><<<grid(W * IH * 3), 256>>>(horizontal.as<uint8_t>(), rgb.as<uint8_t>());
     resize_axis<true><<<grid(N * 3), 256>>>(output.as<uint8_t>(), horizontal.as<uint8_t>());
     return output;

@@ -4,8 +4,10 @@
 struct ColorMatrix {
     float kr, kb;
     bool full;
+    AVChromaLocation chroma_location = AVCHROMA_LOC_UNSPECIFIED;
 };
 ColorMatrix color_matrix(const AVCodecParameters*);
-Buffer resize_frame(const AVFrame&, ColorMatrix);
+enum class ChromaFilter { bilinear, bicubic };
+Buffer resize_frame(const AVFrame&, ColorMatrix, ChromaFilter filter = ChromaFilter::bilinear);
 void pack_nv12(const Buffer& rgb, AVFrame&, ColorMatrix);
 Buffer lab_transfer(Compute&, const Tensor& decoded, const Buffer& reference);

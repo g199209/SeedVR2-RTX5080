@@ -1,28 +1,30 @@
-"""Export the RGB8/Pillow reference for the first decoded H.264 frame."""
+"""Export ComfyUI's PyAV decode and RGB8/Pillow resize for one frame or a full clip."""
 
-import subprocess
-import sys
+import argparse
+
+import av
 import numpy as np
 from PIL import Image
 
-raw = subprocess.check_output(
-    [
-        "ffmpeg",
-        "-loglevel",
-        "error",
-        "-i",
-        sys.argv[1],
-        "-frames:v",
-        "1",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "gbrpf32le",
-        "-",
-    ]
-)
-planes = np.frombuffer(raw, dtype="<f4").reshape(3, 768, 1344)
-rgb = (planes[[2, 0, 1]].transpose(1, 2, 0) * 255).clip(0, 255).astype("uint8")
-np.asarray(Image.fromarray(rgb).resize((2688, 1536), Image.Resampling.LANCZOS)).tofile(
-    sys.argv[2]
-)
+parser = argparse.ArgumentParser()
+parser.add_argument("input")
+parser.add_argument("output")
+parser.add_argument("--all-frames", action="store_true")
+args = parser.parse_args()
+
+with av.open(args.input) as container, open(args.output, "wb") as output:
+    count = 0
+    for frame in container.decode(video=0):
+        if frame.format.name == "yuvj420p":
+            rgb = frame.to_ndarray(format="rgb24")
+        else:
+            rgb = np.clip(frame.to_ndarray(format="gbrpf32le") * 255, 0, 255).astype(
+                np.uint8
+            )
+        resized = Image.fromarray(rgb).resize((2688, 1536), Image.Resampling.LANCZOS)
+        output.write(np.asarray(resized).tobytes())
+        count += 1
+        if not args.all_frames:
+            break
+    if not count:
+        raise ValueError("no video frames")

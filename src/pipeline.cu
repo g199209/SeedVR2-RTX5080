@@ -270,7 +270,8 @@ void restore(const Options& options) {
     std::vector<uint8_t> host(frame_bytes);
     auto matrix = color_matrix(input.format->streams[input.video]->codecpar);
     input.read([&](const AVFrame& frame) {
-        Buffer rgb = resize_frame(frame, matrix);
+        Buffer rgb = resize_frame(
+            frame, matrix, options.reference_mode ? ChromaFilter::bicubic : ChromaFilter::bilinear);
         GPU(cudaMemcpy(host.data(), rgb.storage.get(), frame_bytes, cudaMemcpyDeviceToHost));
         refs.append(host);
     });
@@ -294,11 +295,11 @@ void restore(const Options& options) {
         }
     std::cerr << "frames=" << frames << " latents=" << latents << " tiles=" << tiles.size()
               << " precision=" << (options.nvfp4 ? "nvfp4" : "int8")
-              << " vae=" << (options.reference_vae ? "reference" : "fast") << '\n';
+              << " mode=" << (options.reference_mode ? "reference" : "fast") << '\n';
     timer.stage("NVDEC + Lanczos");
     Tensor encoded(latents, LH, LW, 16);
     {
-        Vae vae(gpu, vae_file, options.reference_vae);
+        Vae vae(gpu, vae_file, options.reference_mode);
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4);
         Buffer acc(encoded.size() * 4), den(LH * LW * 4);
         GPU(cudaMemsetAsync(acc.storage.get(), 0, encoded.size() * 4));
@@ -340,7 +341,7 @@ void restore(const Options& options) {
     Scratch tiles_out;
     tiles_out.map(tile_samples * 2);
     {
-        Vae vae(gpu, vae_file, options.reference_vae);
+        Vae vae(gpu, vae_file, options.reference_mode);
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
         for (auto a : tiles)
             for (int f = 0; f < latents; ++f) {

@@ -93,7 +93,9 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=141)
     parser.add_argument("--tile", type=int, default=768)
     parser.add_argument("--chunk", type=int, default=13)
-    parser.add_argument("--vae", choices=("fast", "reference"), default="fast")
+    parser.add_argument(
+        "--mode", "--vae", dest="vae", choices=("fast", "reference"), default="fast"
+    )
     parser.add_argument("--precision", choices=("nvfp4", "int8"), default="nvfp4")
     parser.add_argument(
         "--sm-mhz",

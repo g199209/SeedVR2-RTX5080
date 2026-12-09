@@ -21,7 +21,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc < 3) {
-        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision nvfp4|int8] [--vae "
+        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision nvfp4|int8] [--mode "
                      "fast|reference] [--chunk 13] "
                      "[--tile 768] [--seed 42] [--models DIR]\n"
                      "       seedvr2 inspect CHECKPOINT\n";
@@ -36,10 +36,10 @@ int main(int argc, char** argv) try {
             if (value != "int8" && value != "nvfp4")
                 throw std::runtime_error("unknown DiT precision");
             opts.nvfp4 = value == "nvfp4";
-        } else if (key == "--vae") {
+        } else if (key == "--mode" || key == "--vae") {
             if (value != "fast" && value != "reference")
-                throw std::runtime_error("unknown VAE mode");
-            opts.reference_vae = value == "reference";
+                throw std::runtime_error("unknown execution mode");
+            opts.reference_mode = value == "reference";
         } else if (key == "--chunk")
             opts.chunk = integer<int>(value);
         else if (key == "--tile")
