@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -94,6 +95,65 @@ class Scratch {
         return static_cast<T*>(mapping) + i;
     }
 };
+// A bounded staging ring makes the DMA source/destination pinned even when
+// long shots spill to file-backed scratch. Events protect the two reused slots.
+class TransferRing {
+    struct Slot {
+        void* host = nullptr;
+        cudaEvent_t event = nullptr;
+        void* destination = nullptr;
+        size_t bytes = 0;
+        Slot() {
+            GPU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+        ~Slot() {
+            cudaEventSynchronize(event);
+            if (host)
+                cudaFreeHost(host);
+            cudaEventDestroy(event);
+        }
+        void finish() {
+            GPU(cudaEventSynchronize(event));
+            if (destination) {
+                std::memcpy(destination, host, bytes);
+                destination = nullptr;
+            }
+        }
+    };
+    std::array<Slot, 2> slots;
+    size_t capacity;
+    unsigned cursor = 0;
+    Slot& next(size_t bytes) {
+        if (bytes > capacity)
+            throw std::runtime_error("transfer exceeds slot capacity");
+        auto& slot = slots[cursor++ % slots.size()];
+        slot.finish();
+        return slot;
+    }
+
+  public:
+    explicit TransferRing(size_t size) : capacity(size) {
+        for (auto& slot : slots)
+            GPU(cudaMallocHost(&slot.host, size));
+    }
+    template <class Fill> void upload(void* device, size_t bytes, Fill fill) {
+        auto& slot = next(bytes);
+        fill(static_cast<uint8_t*>(slot.host));
+        GPU(cudaMemcpyAsync(device, slot.host, bytes, cudaMemcpyHostToDevice));
+        GPU(cudaEventRecord(slot.event));
+    }
+    void download(void* host, const void* device, size_t bytes) {
+        auto& slot = next(bytes);
+        GPU(cudaMemcpyAsync(slot.host, device, bytes, cudaMemcpyDeviceToHost));
+        GPU(cudaEventRecord(slot.event));
+        slot.destination = host;
+        slot.bytes = bytes;
+    }
+    void finish() {
+        for (auto& slot : slots)
+            slot.finish();
+    }
+};
 struct Tile {
     int y, x, h, w;
     size_t offset;
@@ -103,15 +163,20 @@ __global__ void pixels_to_half(half* out, const uint8_t* src, int n) {
     if (i < n)
         out[i] = float(src[i]) * (2.f / 255) - 1.f;
 }
-Tensor tile_pixels(Scratch& ref, int start, int count, int frames, Tile a) {
+Tensor tile_pixels(Scratch& ref, TransferRing& transfers, int start, int count, int frames, Tile a) {
     Tensor x(count, a.h, a.w, 3);
     Buffer bytes(x.size());
     size_t pitch = a.w * 3;
-    for (int i = 0; i < count; ++i) {
-        auto src = ref.at<uint8_t>(std::min(start + i, frames - 1) * frame_bytes + (a.y * W + a.x) * 3);
-        GPU(cudaMemcpy2DAsync(bytes.as<uint8_t>() + size_t(i) * a.h * pitch, pitch, src, W * 3, pitch,
-                              a.h, cudaMemcpyHostToDevice));
-    }
+    transfers.upload(bytes.storage.get(), x.size(), [&](uint8_t* dst) {
+        for (int i = 0; i < count; ++i) {
+            auto* src =
+                ref.at<uint8_t>(std::min(start + i, frames - 1) * frame_bytes + (a.y * W + a.x) * 3);
+            for (int y = 0; y < a.h; ++y) {
+                std::memcpy(dst, src + size_t(y) * W * 3, pitch);
+                dst += pitch;
+            }
+        }
+    });
     pixels_to_half<<<grid(x.size()), 256>>>(x.data(), bytes.as<uint8_t>(), x.size());
     return x;
 }
@@ -233,13 +298,14 @@ void restore(const Options& options) {
     Tensor encoded(latents, LH, LW, 16);
     {
         Vae vae(gpu, vae_file);
+        TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4);
         Buffer acc(encoded.size() * 4), den(LH * LW * 4);
         GPU(cudaMemsetAsync(acc.storage.get(), 0, encoded.size() * 4));
         GPU(cudaMemsetAsync(den.storage.get(), 0, LH * LW * 4));
         for (auto a : tiles) {
             Tile small{a.y / 8, a.x / 8, a.h / 8, a.w / 8, 0};
             for (int f = 0; f < latents; ++f) {
-                auto x = tile_pixels(refs, f ? 4 * f - 3 : 0, f ? 4 : 1, frames, a);
+                auto x = tile_pixels(refs, transfers, f ? 4 * f - 3 : 0, f ? 4 : 1, frames, a);
                 auto z = vae.encode(x, f == 0);
                 blend<<<grid(z.size()), 256>>>(acc.as<float>() + size_t(f) * LH * LW * 16,
                                                den.as<float>(), z.data(), 1, small, LH, LW, 16, 8,
@@ -274,36 +340,50 @@ void restore(const Options& options) {
     tiles_out.map(tile_samples * 2);
     {
         Vae vae(gpu, vae_file);
+        TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
         for (auto a : tiles)
             for (int f = 0; f < latents; ++f) {
                 auto y = vae.decode(tile_latent(merged, f, a), f == 0);
                 int first = f ? 4 * f - 3 : 0;
                 int count = std::min(frames - first, y.t);
                 size_t per = size_t(a.h) * a.w * 3;
-                GPU(cudaMemcpy(tiles_out.at<half>(a.offset + size_t(first) * per), y.data(),
-                               count * per * 2, cudaMemcpyDeviceToHost));
+                transfers.download(tiles_out.at<half>(a.offset + size_t(first) * per), y.data(),
+                                   count * per * sizeof(half));
             }
+        transfers.finish();
     }
     merged = {};
     timer.stage("VAE decode");
     {
         VideoOutput output(tmp.path(), input);
-        Buffer acc(frame_bytes * 4), den(size_t(H) * W * 4), ref(frame_bytes);
+        size_t features_bytes = tile_samples / frames * sizeof(half);
+        Buffer stage(features_bytes + frame_bytes);
+        TransferRing transfers(features_bytes + frame_bytes);
+        Buffer ref;
+        ref.storage = std::shared_ptr<void>(stage.storage, stage.as<uint8_t>() + features_bytes);
+        Buffer acc(frame_bytes * 4), den(size_t(H) * W * 4);
         GPU(cudaMemsetAsync(den.storage.get(), 0, size_t(H) * W * 4));
         Tensor decoded(1, H, W, 3);
         for (int f = 0; f < frames; ++f) {
             GPU(cudaMemsetAsync(acc.storage.get(), 0, frame_bytes * 4));
+            transfers.upload(stage.storage.get(), features_bytes + frame_bytes, [&](uint8_t* dst) {
+                for (auto a : tiles) {
+                    size_t elements = size_t(a.h) * a.w * 3;
+                    std::memcpy(dst, tiles_out.at<half>(a.offset + size_t(f) * elements),
+                                elements * sizeof(half));
+                    dst += elements * sizeof(half);
+                }
+                std::memcpy(dst, refs.at<uint8_t>(size_t(f) * frame_bytes), frame_bytes);
+            });
+            auto* data = stage.as<half>();
             for (auto a : tiles) {
-                Tensor y(1, a.h, a.w, 3);
-                GPU(cudaMemcpyAsync(y.data(), tiles_out.at<half>(a.offset + size_t(f) * y.size()),
-                                    y.size() * 2, cudaMemcpyHostToDevice));
-                blend<<<grid(y.size()), 256>>>(acc.as<float>(), den.as<float>(), y.data(), 1, a, H, W,
-                                               3, overlap, !f);
+                size_t elements = size_t(a.h) * a.w * 3;
+                blend<<<grid(elements), 256>>>(acc.as<float>(), den.as<float>(), data, 1, a, H, W, 3,
+                                               overlap, !f);
+                data += elements;
             }
             finish_blend<<<grid(frame_bytes), 256>>>(decoded.data(), acc.as<float>(), den.as<float>(),
                                                      H * W, 3, frame_bytes);
-            GPU(cudaMemcpyAsync(ref.storage.get(), refs.at<uint8_t>(size_t(f) * frame_bytes),
-                                frame_bytes, cudaMemcpyHostToDevice));
             auto rgb = lab_transfer(gpu, decoded, ref);
             auto surface = output.frame();
             surface->pts = input.timing[f].pts;
