@@ -29,6 +29,14 @@ Tensor::Tensor(int frames, int height, int width, int channels)
 int grid(size_t n) {
     return static_cast<int>((n + 255) / 256);
 }
+Tensor Tensor::frame_slice(int start, int count) const {
+    if (start < 0 || count < 1 || start > t - count)
+        throw std::runtime_error("invalid temporal slice");
+    Tensor view = *this;
+    view.t = count;
+    view.buf.storage = std::shared_ptr<void>(buf.storage, data() + size_t(start) * h * w * c);
+    return view;
+}
 Compute::Compute() {
     cudaDeviceProp device{};
     GPU(cudaGetDeviceProperties(&device, 0));
@@ -297,9 +305,10 @@ Buffer finish_group_moments(const Buffer& partial, int frames, int tiles, int sa
                                          samples_per_group);
     return stats;
 }
-template <int G>
+template <int G, bool Split>
 __global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const ChannelGroup<G>* w,
-                          const ChannelGroup<G>* bias, const float2* stats, int pixels, bool silu) {
+                          const ChannelGroup<G>* bias, const float2* stats, int pixels, bool silu,
+                          ChannelGroup<G>* suffix, int prefix_frames) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i >= size_t(pixels) * 32)
         return;
@@ -311,6 +320,12 @@ __global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const Ch
     for (int c = 0; c < G; ++c) {
         float f = (float(v.value[c]) - p.x) * p.y * float(scale.value[c]) + float(b.value[c]);
         v.value[c] = silu ? f / (1.f + expf(-f)) : f;
+    }
+    if constexpr (Split) {
+        if (blockIdx.y >= prefix_frames) {
+            suffix[offset - size_t(prefix_frames) * pixels * 32] = v;
+            return;
+        }
     }
     y[offset] = v;
 }
@@ -401,17 +416,26 @@ Buffer add_with_moments(Tensor& x, const Tensor& residual) {
     return with_group_width(x.c, [&]<int G>() { return moments<G, true>(x, &residual); });
 }
 Tensor group_norm(DeviceWeights& weights, const Tensor& x, const std::string& key, bool silu,
-                  const Buffer& previous) {
+                  const Buffer& previous, Tensor* last_two) {
     int pixels = x.h * x.w;
-    Tensor y(x.t, x.h, x.w, x.c);
+    Tensor y(last_two ? x.t - 2 : x.t, x.h, x.w, x.c);
+    if (last_two)
+        *last_two = Tensor(2, x.h, x.w, x.c);
     with_group_width(x.c, [&]<int G>() {
         using Pack = ChannelGroup<G>;
         Buffer stats = previous;
         if (!stats.storage)
             stats = weights.reference_vae_order ? reference_moments(x) : moments<G, false>(x, nullptr);
-        normalize<G><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
-            y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
-            weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu);
+        auto launch = [&]<bool Split>() {
+            normalize<G, Split><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
+                y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
+                weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu,
+                Split ? last_two->buf.as<Pack>() : nullptr, y.t);
+        };
+        if (last_two)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     });
     return y;
 }

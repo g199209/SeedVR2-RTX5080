@@ -38,6 +38,7 @@ struct Tensor {
     int t = 0, h = 0, w = 0, c = 0;
     Tensor() = default;
     Tensor(int frames, int height, int width, int channels);
+    Tensor frame_slice(int start, int count) const;
     size_t rows() const {
         return size_t(t) * h * w;
     }
@@ -78,6 +79,6 @@ void add(Tensor& x, const Tensor& residual);
 Buffer finish_group_moments(const Buffer& partial, int frames, int tiles, int samples_per_group);
 Buffer add_with_moments(Tensor&, const Tensor& residual);
 Tensor group_norm(DeviceWeights&, const Tensor&, const std::string&, bool silu,
-                  const Buffer& previous = {});
+                  const Buffer& previous = {}, Tensor* last_two = nullptr);
 void bias_add(Tensor&, const half*);
 Tensor flash_attention(const Tensor&, const Tensor&, const Tensor&, int batch);

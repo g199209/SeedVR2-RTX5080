@@ -9,4 +9,4 @@ void winograd_conv(Compute&, DeviceWeights&, const std::string& key, const Tenso
                    Tensor& y, int kt, int pad, WinogradOutput post = {});
 
 void winograd6(Compute&, DeviceWeights&, const std::string&, const Tensor&, const half*, Tensor&, int,
-               int, WinogradOutput post = {});
+               int, WinogradOutput post = {}, const half* input_suffix = nullptr);

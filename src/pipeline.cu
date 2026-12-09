@@ -167,16 +167,22 @@ Tensor tile_pixels(Scratch& ref, TransferRing& transfers, int start, int count, 
     Tensor x(count, a.h, a.w, 3);
     Buffer bytes(x.size());
     size_t pitch = a.w * 3;
-    transfers.upload(bytes.storage.get(), x.size(), [&](uint8_t* dst) {
-        for (int i = 0; i < count; ++i) {
-            auto* src =
-                ref.at<uint8_t>(std::min(start + i, frames - 1) * frame_bytes + (a.y * W + a.x) * 3);
-            for (int y = 0; y < a.h; ++y) {
-                std::memcpy(dst, src + size_t(y) * W * 3, pitch);
-                dst += pitch;
-            }
-        }
-    });
+    size_t per = size_t(a.h) * pitch;
+    for (int first = 0; first < count; first += 4) {
+        int length = std::min(4, count - first);
+        transfers.upload(
+            bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per, [&](uint8_t* dst) {
+                for (int i = 0; i < length; ++i) {
+                    auto* src =
+                        ref.at<uint8_t>(size_t(std::min(start + first + i, frames - 1)) * frame_bytes +
+                                        (a.y * W + a.x) * 3);
+                    for (int y = 0; y < a.h; ++y) {
+                        std::memcpy(dst, src + size_t(y) * W * 3, pitch);
+                        dst += pitch;
+                    }
+                }
+            });
+    }
     pixels_to_half<<<grid(x.size()), 256>>>(x.data(), bytes.as<uint8_t>(), x.size());
     return x;
 }
@@ -208,12 +214,6 @@ __global__ void finish_blend(half* dst, const float* sum, const float* den, int 
     if (i < n)
         dst[i] = sum[i] / fmaxf(1e-6f, den[(i / c) % hw]);
 }
-Tensor part(const Tensor& x, int start, int frames) {
-    auto t = x;
-    t.t = frames;
-    t.buf.storage = std::shared_ptr<void>(x.buf.storage, x.data() + size_t(start) * x.h * x.w * x.c);
-    return t;
-}
 __global__ void merge_chunks(half* dst, const half* src, int n, int plane, int fade) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n)
@@ -225,10 +225,13 @@ __global__ void merge_chunks(half* dst, const half* src, int n, int plane, int f
     } else
         dst[i] = src[i];
 }
-Tensor tile_latent(const Tensor& latent, int f, Tile a) {
-    Tensor z(1, a.h / 8, a.w / 8, 16);
+Tensor tile_latent(const Tensor& latent, int f, Tile a, int count) {
+    Tensor z(count, a.h / 8, a.w / 8, 16);
     const half* src = latent.data() + ((size_t(f) * LH + a.y / 8) * LW + a.x / 8) * 16;
-    GPU(cudaMemcpy2DAsync(z.data(), z.w * 32, src, LW * 32, z.w * 32, z.h, cudaMemcpyDeviceToDevice));
+    for (int t = 0; t < count; ++t)
+        GPU(cudaMemcpy2DAsync(z.data() + size_t(t) * z.h * z.w * 16, z.w * 32,
+                              src + size_t(t) * LH * LW * 16, LW * 32, z.w * 32, z.h,
+                              cudaMemcpyDeviceToDevice));
     return z;
 }
 class PartialOutput {
@@ -306,12 +309,15 @@ void restore(const Options& options) {
         GPU(cudaMemsetAsync(den.storage.get(), 0, LH * LW * 4));
         for (auto a : tiles) {
             Tile small{a.y / 8, a.x / 8, a.h / 8, a.w / 8, 0};
-            for (int f = 0; f < latents; ++f) {
-                auto x = tile_pixels(refs, transfers, f ? 4 * f - 3 : 0, f ? 4 : 1, frames, a);
+            int batch = vae.latent_batch_limit(a.h, a.w);
+            for (int f = 0; f < latents;) {
+                int length = f ? std::min(batch, latents - f) : 1;
+                auto x = tile_pixels(refs, transfers, f ? 4 * f - 3 : 0, f ? 4 * length : 1, frames, a);
                 auto z = vae.encode(x, f == 0);
                 blend<<<grid(z.size()), 256>>>(acc.as<float>() + size_t(f) * LH * LW * 16,
-                                               den.as<float>(), z.data(), 1, small, LH, LW, 16, 8,
+                                               den.as<float>(), z.data(), length, small, LH, LW, 16, 8,
                                                f == 0);
+                f += length;
             }
         }
         finish_blend<<<grid(encoded.size()), 256>>>(encoded.data(), acc.as<float>(), den.as<float>(),
@@ -328,8 +334,8 @@ void restore(const Options& options) {
             auto& sample = noise[length];
             if (!sample.samples.storage)
                 sample = normal_noise(length, LH, LW, options.seed);
-            auto out = model.denoise(part(encoded, f, length), sample);
-            merge_chunks<<<grid(out.size()), 256>>>(part(merged, f, length).data(), out.data(),
+            auto out = model.denoise(encoded.frame_slice(f, length), sample);
+            merge_chunks<<<grid(out.size()), 256>>>(merged.frame_slice(f, length).data(), out.data(),
                                                     out.size(), LH * LW * 16,
                                                     f ? std::min(ov, length) : 0);
             if (f + length == latents)
@@ -343,15 +349,21 @@ void restore(const Options& options) {
     {
         Vae vae(gpu, vae_file, options.reference_mode);
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
-        for (auto a : tiles)
-            for (int f = 0; f < latents; ++f) {
-                auto y = vae.decode(tile_latent(merged, f, a), f == 0);
-                int first = f ? 4 * f - 3 : 0;
-                int count = std::min(frames - first, y.t);
+        for (auto a : tiles) {
+            int batch = vae.latent_batch_limit(a.h, a.w);
+            for (int f = 0; f < latents;) {
+                int length = f ? std::min(batch, latents - f) : 1;
+                auto y = vae.decode(tile_latent(merged, f, a, length), f == 0);
+                int first = f ? 4 * f - 3 : 0, count = std::min(frames - first, y.t);
                 size_t per = size_t(a.h) * a.w * 3;
-                transfers.download(tiles_out.at<half>(a.offset + size_t(first) * per), y.data(),
-                                   count * per * sizeof(half));
+                for (int start = 0; start < count; start += 4) {
+                    int take = std::min(4, count - start);
+                    transfers.download(tiles_out.at<half>(a.offset + size_t(first + start) * per),
+                                       y.data() + size_t(start) * per, take * per * sizeof(half));
+                }
+                f += length;
             }
+        }
         transfers.finish();
     }
     merged = {};

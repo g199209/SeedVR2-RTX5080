@@ -91,11 +91,22 @@ __device__ __forceinline__ void load6(const half* src, half* dst, int stride, in
             dst[(r * 8 + j) * stride] = b[r];
     }
 }
+template <bool Split>
 __global__ void input6(const half* x, const half* tail, half* v, int first, int nx, int h, int w,
-                       int ci, int halo, int pad) {
+                       int ci, int halo, int pad, const half* suffix, int prefix_frames) {
     int ch = blockIdx.z * blockDim.x + threadIdx.x, f = blockIdx.y, tile = first + blockIdx.x;
-    auto* plane =
-        f < halo && tail ? tail + size_t(f) * h * w * ci : x + size_t(max(0, f - halo)) * h * w * ci;
+    const half* planes = x;
+    int frame = max(0, f - halo);
+    if (f < halo && tail) {
+        planes = tail;
+        frame = f;
+    } else if constexpr (Split) {
+        if (frame >= prefix_frames) {
+            planes = suffix;
+            frame -= prefix_frames;
+        }
+    }
+    auto* plane = planes + size_t(frame) * h * w * ci;
     int x0 = tile % nx * 6 - pad, y0 = tile / nx * 6 - pad;
     size_t stride = size_t(gridDim.x) * gridDim.y * ci;
     half* out = v + (blockIdx.x * gridDim.y + f) * ci + ch;
@@ -169,7 +180,8 @@ __global__ void output6(const T* product, const half* bias, half* y, int first, 
 }
 } // namespace
 void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
-               const half* tail, Tensor& y, int orig, int pad, WinogradOutput post) {
+               const half* tail, Tensor& y, int orig, int pad, WinogradOutput post,
+               const half* input_suffix) {
     const int ci = x.c;
     int kt = (!tail && y.t == 1) ? 1 : orig, k = kt * ci, tc = (y.t + kt - 1) * ci;
     // Only the continuing filter is reused throughout a tile. Keep the folded
@@ -203,8 +215,14 @@ void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const
     for (int first = 0; first < tiles; first += batch) {
         int n = std::min(batch, tiles - first);
         int in_threads = std::min(ci, 128), out_threads = std::min(y.c, 128);
-        input6<<<dim3(n, y.t + kt - 1, ci / in_threads), in_threads>>>(
-            x.data(), tail, v.as<half>(), first, nx, y.h, y.w, ci, kt - 1, pad);
+        auto transform = [&]<bool Split>() {
+            input6<Split><<<dim3(n, y.t + kt - 1, ci / in_threads), in_threads>>>(
+                x.data(), tail, v.as<half>(), first, nx, y.h, y.w, ci, kt - 1, pad, input_suffix, x.t);
+        };
+        if (input_suffix)
+            transform.template operator()<true>();
+        else
+            transform.template operator()<false>();
         if (frames_per_batch > 1 && (first == 0 || n != batch)) {
             temporal_matrices<<<grid(64 * frames_per_batch), 256>>>(
                 matrices.as<void*>(), u.as<half>(), v.as<half>(), product.storage.get(), n, y.c, ci, k,
