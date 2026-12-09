@@ -1,3 +1,4 @@
+#include "int8_gemm.cuh"
 #include "quant.cuh"
 #include <cub/block/block_reduce.cuh>
 #include <cuda_bf16.h>
@@ -111,11 +112,21 @@ static Tensor int8_linear(Compute& g, DeviceWeights& weights, const Tensor& x, c
     // Bound the lifetime of the INT32 accumulator and keep odd text sequence lengths supported.
     for (int start = 0; start < m; start += 8192) {
         int count = std::min(8192, m - start), pad = (count + 3) / 4 * 4;
-        Buffer qx(size_t(pad) * k), scales(size_t(count) * 4), acc(size_t(pad) * n * 4);
+        Buffer qx(size_t(pad) * k), scales(size_t(count) * 4);
         pack_int8<<<count, 256, k * sizeof(Brain)>>>(x.bf() + size_t(start) * k, qx.as<int8_t>(),
                                                      scales.as<float>(), k);
         if (pad > count)
             GPU(cudaMemsetAsync(qx.as<int8_t>() + size_t(count) * k, 0, size_t(pad - count) * k));
+        if (count >= 256) {
+            auto matrix = weights.get(key + ".weight");
+            auto scale = weights.get(key + ".weight_scale");
+            const Brain* bias =
+                weights.file.contains(key + ".bias") ? weights.get(key + ".bias").as<Brain>() : nullptr;
+            if (scaled_int8_gemm(qx.as<int8_t>(), matrix.as<int8_t>(), scales.as<float>(),
+                                 scale.as<float>(), bias, y.bf() + size_t(start) * n, count, n, k))
+                continue;
+        }
+        Buffer acc(size_t(pad) * n * 4);
         int one = 1, zero = 0;
         GPU(cublasGemmEx(g.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, pad, k, &one,
                          weights.get(key + ".weight").storage.get(), CUDA_R_8I, k, qx.storage.get(),
