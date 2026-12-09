@@ -12,9 +12,9 @@ cmake --build --preset rtx5080
 ./build/seedvr2 input.mp4 output.mp4
 ```
 
-The validated default is `--precision int8 --chunk 13 --tile 768 --seed 42`. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
+The default is `--precision nvfp4 --chunk 13 --tile 768 --seed 42`. It preserves the project’s original native NVFP4 numerical reference. Use `--precision int8` to select the 7B ConvRot checkpoint and its lower-operation-count VAE implementation. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
 
-The default model directory is `./models`. Put the following files directly in that directory. The NVFP4 checkpoint is used by `--precision nvfp4`.
+The default model directory is `./models`. Put the following files directly in that directory. The default loads the NVFP4 checkpoint. The INT8 option loads the ConvRot checkpoint.
 
 ```text
 seedvr2_ema_vae_fp16.safetensors
@@ -33,19 +33,19 @@ The release checks the tensor shapes, dtypes and quantization scheme before deco
 ## Runtime
 
 1. NVDEC produces CUDA surfaces. CUDA kernels reconstruct left-sited chroma, convert to RGB8 and apply separable 2× Lanczos with an RGB8 intermediate, matching the Pillow resize used by the reference.
-2. The causal VAE splits space into overlapping tiles and carries per-layer history through time. Its spatial Winograd F(4×4, 3×3) convolution reads the causal halo directly. Transformed weights are cached. GEMM accumulates in FP32. CUTLASS and cuDNN handle the other filter shapes.
-3. NaDiT applies the 36 multimodal transformer blocks, including fixed text conditioning, alternating window layouts, partial 3D RoPE and one-step Euler. INT8 uses a regular 256-element Hadamard transform and per-token activation scaling. NVFP4 uses native block-scaled Tensor Core GEMM. Both paths use BF16 hidden states. Windows of equal length share attention launches.
+2. The causal VAE splits space into overlapping tiles and carries per-layer history through time. The NVFP4 mode uses spatial Winograd F(4×4, 3×3), the original temporal tap order and the original per-lane FP32 GroupNorm reduction order. The kernels coalesce adjacent channels, reuse causal history, and add upsampler bias during pixel shuffle. INT8 mode uses F(6×6, 3×3) on larger maps, folds the first-frame taps and fuses residual writes with GroupNorm statistics. Both modes accumulate their Winograd GEMMs in FP32.
+3. NaDiT applies the 36 multimodal transformer blocks, including fixed text conditioning, alternating window layouts, partial 3D RoPE and one-step Euler. INT8 uses a regular 256-element Hadamard transform and per-token activation scaling. The video GEMM epilogue writes scaled, biased BF16 output directly. NVFP4 uses native block-scaled Tensor Core GEMM, exact E2M1 activation packing and cached cuBLASLt plans. The normalization kernel also computes per-row maxima, and MLP activation packing applies BF16 GELU. Both paths use BF16 hidden states. Windows of equal length share attention launches.
 4. The default DiT window spans 13 pixel frames, equivalent to four latent frames, with a two-latent-frame overlap. The engine merges these latents before decoding. It handles the first frame separately and crops final padding back to the input frame count.
 5. CUDA performs wavelet reconstruction and per-frame LAB histogram matching. NVENC encodes H.264 with preset P5 and constant QP 16. FFmpeg muxes the original audio packets.
 
-Encoder, DiT and decoder run in successive phases to share the 16 GB device. The implementation stages resized RGB8 frames in a temporary file. Decoded FP16 tiles use anonymous host memory when the clip fits the host-memory budget and file-backed scratch for larger clips. For the 141-frame workload, allow about 7 GB combined scratch in RAM and temporary storage. Runtime does not load Python, PyTorch or ComfyUI.
+Encoder, DiT and decoder run in successive phases to share the 16 GB device. CUDA events protect two pinned staging slots during tile transfers. The implementation stages resized RGB8 frames in a temporary file. Decoded FP16 tiles use anonymous host memory when the clip fits the host-memory budget and file-backed scratch for larger clips. For the 141-frame workload, allow about 7 GB combined scratch in RAM and temporary storage. Runtime does not load Python, PyTorch or ComfyUI.
 
 ## Reproduce validation
 
 The reference exporters use the reference ComfyUI installation's Python interpreter. Run the native checks in WSL. Pass paths in the operating system's own notation when the reference interpreter runs on Windows.
 
 ```sh
-cmake --build build --target validate_resize validate_vae validate_dit bench_vae
+cmake --build build --target validate_resize validate_vae validate_dit validate_fp4 bench_vae bench_roofline bench_nvfp4_gemm
 ```
 
 | Check | Generate the fixture | Native check |
@@ -58,12 +58,14 @@ cmake --build build --target validate_resize validate_vae validate_dit bench_vae
 For an end-to-end run, the benchmarking helper records wall time and periodically samples the entire GPU's memory use. The comparison helper checks PTS and AAC payload/timestamps, then reports SSIM, luma PSNR and the mean absolute difference of consecutive luma residuals. These scores measure agreement with the specified reference encode.
 
 ```sh
-python tests/benchmark.py int8.log ./build/seedvr2 input.mp4 output.mp4 --precision int8
-python tests/compare_video.py input.mp4 reference.mp4 output.mp4
+python tests/benchmark.py nvfp4.log ./build/seedvr2 input.mp4 output.mp4
+python tests/compare_video.py input.mp4 reference.mp4 output.mp4 --floor-against full-nvfp4.mp4 --exact-pixels-against full-nvfp4.mp4
 ```
 
 `tests/benchmark_comfy.py` replays a saved prompt in an isolated local ComfyUI process. Its arguments are the ComfyUI directory, shared model directory, workflow JSON, input MP4 and new output MP4. The `prompt` tag of a reference MP4 contains the workflow. The helper reports process startup and prompt execution separately.
 
 The model architecture and reference fixtures follow the [ByteDance SeedVR implementation](https://github.com/ByteDance-Seed/SeedVR) and the [ComfyUI SeedVR implementation](https://github.com/Comfy-Org/ComfyUI/tree/master/comfy/ldm/seedvr).
 
-Full-shot A/B results, layer checks and the selected production settings are in the [RTX 5080 benchmark](BENCHMARK.md).
+Run `build/bench_roofline` on an idle GPU to measure device copy bandwidth, FP16 Winograd GEMMs and the INT8 and NVFP4 projections including activation packing. `build/bench_nvfp4_gemm` times cuBLASLt candidates on the production video shapes and reports how many BF16 outputs differ from the default heuristic. `build/validate_fp4` checks midpoint rounding, BF16 GELU bounds and the fused projection against an explicitly materialized activation. Run `python tests/count_contractions.py --frames 141 --precision nvfp4` for the corresponding video projection and spatial Winograd operation counts. The frame floor check compares each decoded frame and each adjacent-frame residual against the same ComfyUI reference and exits nonzero on a regression.
+
+Full-shot A/B results, hardware counters, per-frame checks and the selected production settings are in the [RTX 5080 benchmark](BENCHMARK.md).
