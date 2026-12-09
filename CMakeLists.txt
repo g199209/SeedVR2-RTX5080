@@ -41,7 +41,7 @@ target_link_libraries(seedvr_core PUBLIC
 
 add_executable(seedvr2 src/main.cpp)
 target_link_libraries(seedvr2 PRIVATE seedvr_core)
-foreach(tool IN ITEMS validate_vae validate_dit validate_resize bench_vae)
+foreach(tool IN ITEMS validate_vae validate_dit validate_resize bench_vae bench_roofline)
     add_executable(${tool} EXCLUDE_FROM_ALL tests/${tool}.cu)
     target_link_libraries(${tool} PRIVATE seedvr_core)
 endforeach()
