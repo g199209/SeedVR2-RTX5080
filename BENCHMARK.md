@@ -1,5 +1,17 @@
 # RTX 5080 benchmark
 
+## VRAM by output scale
+
+Commit `9aeb9ce` processed the same 13-frame 960×540 H.264 clip at three scales with the default SeedVR2-7B NVFP4 fast settings. Each run started in a fresh process with 1.03 GiB already in use on the RTX 5080. NVML sampled device-wide memory every 50 ms, including the desktop.
+
+| Scale | Encoded output | VAE tiles per frame | Peak VRAM (GiB) |
+|---|---|---:|---:|
+| 1× | 960×544 | 2 | 8.97 |
+| 2× | 1920×1088 | 6 | 11.83 |
+| 4× | 3840×2160 | 18 | 12.48 |
+
+Going from 2× to 4× increased the sampled peak by 0.65 GiB. The VAE processes the additional tiles sequentially, while full-frame buffers and the DiT token count grow with the aligned output area. In a separate 29-frame control using a prototype build, holding the output at 2688×1536 and changing the input size for 1.5×, 2× and 4× gave peaks of 12.65–13.01 GiB.
+
 ## Bounded streaming release
 
 The C++23/CUDA engine processes each temporal segment with the standard SeedVR2-7B NVFP4 DiT, the FP16 VAE and the same 2× spatial geometry. One decoder, encoder and muxer cover the entire input. Segment boundaries reset VAE history and the DiT window grid. The CLI writes resized frames, decoded tiles and latents to bounded RAM or VRAM. The only disk data written by inference is the output MP4.
