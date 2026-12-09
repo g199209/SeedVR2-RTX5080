@@ -7,5 +7,6 @@ struct Options {
     bool reference_mode = false;
     int chunk = 13, tile = 768;
     uint32_t seed = 42;
+    int segment_frames = 0;
 };
 void restore(const Options&);

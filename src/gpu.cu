@@ -4,14 +4,22 @@
 #include <cuda_bf16.h>
 
 void check(cudaError_t s, const char* f) {
+    if (s == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        throw DeviceMemoryError(std::string(f) + ": CUDA allocation budget exhausted");
+    }
     if (s != cudaSuccess)
         throw std::runtime_error(std::string(f) + ": " + cudaGetErrorString(s));
 }
 void check(cudnnStatus_t s, const char* f) {
+    if (s == CUDNN_STATUS_ALLOC_FAILED)
+        throw DeviceMemoryError(f);
     if (s != CUDNN_STATUS_SUCCESS)
         throw std::runtime_error(std::string(f) + ": " + cudnnGetErrorString(s));
 }
 void check(cublasStatus_t s, const char* f) {
+    if (s == CUBLAS_STATUS_ALLOC_FAILED)
+        throw DeviceMemoryError(f);
     if (s != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string(f) + ": " + cublasGetStatusString(s));
 }

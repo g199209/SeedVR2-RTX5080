@@ -8,7 +8,7 @@ struct Noise {
 };
 class Dit {
   public:
-    Dit(Compute&, const Weights&, size_t max_chunk_tokens);
+    Dit(Compute&, const Weights&, size_t max_chunk_tokens, size_t allowance = SIZE_MAX);
     Tensor denoise(const Tensor& latent, const Noise& noise,
                    const std::function<void(const Tensor&)>& first_block = {});
 

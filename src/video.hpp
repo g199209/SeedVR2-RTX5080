@@ -27,13 +27,12 @@ class VideoInput {
   public:
     explicit VideoInput(const std::filesystem::path&);
     ~VideoInput();
-    void read(const std::function<void(const AVFrame&)>&);
+    void read(const std::function<void(const AVFrame&)>&,
+              const std::function<void(AVPacket&)>& audio_packet = {});
     AVFormatContext* format{};
     AVCodecContext* decoder{};
     AVBufferRef* device{};
     int video = -1, audio = -1;
-    std::vector<Packet> audio_packets;
-    std::vector<Timing> timing;
 };
 class VideoOutput {
   public:
@@ -42,6 +41,7 @@ class VideoOutput {
     Frame frame();
     void write(AVFrame*);
     void finish();
+    void write_audio(AVPacket&);
 
   private:
     void drain();
@@ -49,6 +49,4 @@ class VideoOutput {
     AVFormatContext* format{};
     AVCodecContext* encoder{};
     AVStream *video{}, *audio{};
-    size_t next_audio = 0;
-    void audio_until(int64_t, bool);
 };

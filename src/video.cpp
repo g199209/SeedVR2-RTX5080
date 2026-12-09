@@ -24,7 +24,8 @@ static Packet packet_alloc() {
 }
 VideoInput::VideoInput(const std::filesystem::path& path) {
     try {
-        avcheck(avformat_open_input(&format, path.c_str(), nullptr, nullptr), "open input");
+        avcheck(avformat_open_input(&format, path == "-" ? "pipe:0" : path.c_str(), nullptr, nullptr),
+                "open input");
         avcheck(avformat_find_stream_info(format, nullptr), "stream info");
         video = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         avcheck(video, "video stream");
@@ -36,6 +37,9 @@ VideoInput::VideoInput(const std::filesystem::path& path) {
             throw std::runtime_error("input must be 1344x768 H.264 yuv420p");
         if (audio >= 0 && format->streams[audio]->codecpar->codec_id != AV_CODEC_ID_AAC)
             throw std::runtime_error("expected AAC audio");
+        for (unsigned i = 0; i < format->nb_streams; ++i)
+            if (int(i) != video && int(i) != audio)
+                format->streams[i]->discard = AVDISCARD_ALL;
         AVDictionary* options = nullptr;
         av_dict_set(&options, "primary_ctx", "1", 0);
         int rc = av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, nullptr, options, 0);
@@ -69,9 +73,11 @@ VideoInput::~VideoInput() {
     av_buffer_unref(&device);
     avformat_close_input(&format);
 }
-void VideoInput::read(const std::function<void(const AVFrame&)>& consume) {
+void VideoInput::read(const std::function<void(const AVFrame&)>& consume,
+                      const std::function<void(AVPacket&)>& audio_packet) {
     auto pkt = packet_alloc();
     auto f = frame_alloc();
+    int64_t previous = AV_NOPTS_VALUE;
     auto receive = [&] {
         int rc;
         while ((rc = avcodec_receive_frame(decoder, f.get())) >= 0) {
@@ -79,9 +85,9 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume) {
                 f->height != 768)
                 throw std::runtime_error("unexpected NVDEC frame");
             int64_t pts = f->best_effort_timestamp;
-            if (pts == AV_NOPTS_VALUE || (!timing.empty() && pts <= timing.back().pts))
+            if (pts == AV_NOPTS_VALUE || (previous != AV_NOPTS_VALUE && pts <= previous))
                 throw std::runtime_error("non-monotonic video timestamps");
-            timing.push_back({pts, f->duration});
+            previous = pts;
             consume(*f);
             av_frame_unref(f.get());
         }
@@ -93,10 +99,8 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume) {
         if (pkt->stream_index == video) {
             avcheck(avcodec_send_packet(decoder, pkt.get()), "submit video packet");
             receive();
-        } else if (pkt->stream_index == audio) {
-            audio_packets.emplace_back(av_packet_clone(pkt.get()));
-            if (!audio_packets.back())
-                throw std::bad_alloc();
+        } else if (pkt->stream_index == audio && audio_packet) {
+            audio_packet(*pkt);
         }
         av_packet_unref(pkt.get());
     }
@@ -104,12 +108,13 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume) {
         avcheck(rc, "read packet");
     avcheck(avcodec_send_packet(decoder, nullptr), "flush NVDEC");
     receive();
-    if (timing.empty())
+    if (previous == AV_NOPTS_VALUE)
         throw std::runtime_error("video has no frames");
 }
 VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in) : input(in) {
     try {
-        avcheck(avformat_alloc_output_context2(&format, nullptr, "mp4", path.c_str()), "create MP4");
+        avcheck(avformat_alloc_output_context2(&format, nullptr, "mp4", path.c_str()),
+                "create video muxer");
         auto* codec = avcodec_find_encoder_by_name("h264_nvenc");
         if (!codec)
             throw std::runtime_error("missing h264_nvenc");
@@ -163,7 +168,7 @@ VideoOutput::VideoOutput(const std::filesystem::path& path, VideoInput& in) : in
             audio->codecpar->codec_tag = 0;
         }
         avcheck(avio_open(&format->pb, path.c_str(), AVIO_FLAG_WRITE), "open output");
-        avcheck(avformat_write_header(format, nullptr), "MP4 header");
+        avcheck(avformat_write_header(format, nullptr), "container header");
     } catch (...) {
         avcodec_free_context(&encoder);
         if (format) {
@@ -185,17 +190,10 @@ Frame VideoOutput::frame() {
     avcheck(av_hwframe_get_buffer(encoder->hw_frames_ctx, f.get(), 0), "allocate NVENC surface");
     return f;
 }
-void VideoOutput::audio_until(int64_t pts, bool flush) {
-    while (next_audio < input.audio_packets.size()) {
-        auto& pkt = input.audio_packets[next_audio];
-        auto tb = input.format->streams[input.audio]->time_base;
-        if (!flush && av_compare_ts(pkt->dts, tb, pts, video->time_base) > 0)
-            break;
-        av_packet_rescale_ts(pkt.get(), tb, audio->time_base);
-        pkt->stream_index = audio->index;
-        avcheck(av_interleaved_write_frame(format, pkt.get()), "mux AAC");
-        ++next_audio;
-    }
+void VideoOutput::write_audio(AVPacket& pkt) {
+    av_packet_rescale_ts(&pkt, input.format->streams[input.audio]->time_base, audio->time_base);
+    pkt.stream_index = audio->index;
+    avcheck(av_interleaved_write_frame(format, &pkt), "mux AAC");
 }
 void VideoOutput::drain() {
     auto pkt = packet_alloc();
@@ -203,7 +201,6 @@ void VideoOutput::drain() {
     while ((rc = avcodec_receive_packet(encoder, pkt.get())) >= 0) {
         av_packet_rescale_ts(pkt.get(), encoder->time_base, video->time_base);
         pkt->stream_index = video->index;
-        audio_until(pkt->dts, false);
         avcheck(av_interleaved_write_frame(format, pkt.get()), "mux H.264");
     }
     if (rc != AVERROR(EAGAIN) && rc != AVERROR_EOF)
@@ -215,7 +212,6 @@ void VideoOutput::write(AVFrame* f) {
 }
 void VideoOutput::finish() {
     write(nullptr);
-    audio_until(0, true);
-    avcheck(av_write_trailer(format), "MP4 trailer");
+    avcheck(av_write_trailer(format), "container trailer");
     avcheck(avio_closep(&format->pb), "close MP4");
 }

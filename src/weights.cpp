@@ -80,6 +80,10 @@ Weights::Weights(const std::filesystem::path& path) {
         throw;
     }
 }
+void Weights::release_pages() const {
+    if (madvise(mapping, length, MADV_DONTNEED))
+        throw std::runtime_error("cannot release resident weight pages");
+}
 Weights::~Weights() {
     munmap(mapping, length);
 }

@@ -27,7 +27,7 @@ FetchContent_Declare(cutlass_headers
 FetchContent_MakeAvailable(cutlass_headers)
 
 add_library(seedvr_core STATIC
-    src/weights.cpp src/gpu.cu
+    src/weights.cpp src/gpu.cu src/device_budget.cu
     src/vae.cu src/conv.cu src/expand.cu src/winograd.cu src/winograd6.cu
     src/quant.cu src/int8_gemm.cu src/dit.cu src/sdpa.cu src/flash.cu
     src/video.cpp src/image.cu src/pipeline.cu)
@@ -37,7 +37,7 @@ target_include_directories(seedvr_core SYSTEM PRIVATE
     ${cutlass_headers_SOURCE_DIR}/examples/41_fused_multi_head_attention)
 target_compile_options(seedvr_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
 target_link_libraries(seedvr_core PUBLIC
-    CUDA::cudart CUDA::cublas CUDA::cublasLt ${CUDNN_LIBRARY} ${JSON_LIBRARY} PkgConfig::AV)
+    CUDA::cudart CUDA::nvml CUDA::cublas CUDA::cublasLt ${CUDNN_LIBRARY} ${JSON_LIBRARY} PkgConfig::AV)
 
 add_executable(seedvr2 src/main.cpp)
 target_link_libraries(seedvr2 PRIVATE seedvr_core)
@@ -45,3 +45,6 @@ foreach(tool IN ITEMS validate_vae validate_dit validate_resize validate_fp4 ben
     add_executable(${tool} EXCLUDE_FROM_ALL tests/${tool}.cu)
     target_link_libraries(${tool} PRIVATE seedvr_core)
 endforeach()
+
+add_executable(validate_budget EXCLUDE_FROM_ALL tests/validate_budget.cpp)
+target_include_directories(validate_budget PRIVATE src)

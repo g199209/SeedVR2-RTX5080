@@ -43,10 +43,13 @@ struct ConvPlan {
         cudnnDestroyConvolutionDescriptor(conv);
     }
 };
-Vae::Vae(Compute& g, const Weights& f, bool reference_vae_order) : gpu(g), weights(f) {
+Vae::Vae(Compute& g, const Weights& f, bool reference_vae_order, size_t allowance)
+    : gpu(g), weights(f) {
     weights.reference_vae_order = reference_vae_order;
     size_t available, total;
     GPU(cudaMemGetInfo(&available, &total));
+    available = std::min(available, allowance);
+    highres_frames = available < (13ull << 30) ? 2 : 4;
     stream_tail = available < 10ull * 1024 * 1024 * 1024;
     // Pair full-size tiles only with enough startup headroom for the larger temporal batch.
     pair_full_tiles = available >= (13ull << 30);
@@ -358,14 +361,14 @@ Tensor Vae::decode(const Tensor& z, bool first) {
         auto key = "decoder.up_blocks." + std::to_string(i);
         a = resnets(std::move(a), key, 3, stats);
         stats = {};
-        if (i == 2 && !first && !weights.reference_vae_order && a.t > 4 &&
-            a.rows() > size_t(768) * 768) {
+        if (i == 2 && !first && !weights.reference_vae_order && a.t > highres_frames &&
+            a.rows() > size_t(highres_frames) * 768 * 768 / 4) {
             // Keep low-resolution layers together across latent frames, then
             // emit the high-resolution tail in four-frame slices.
             Tensor result(a.t, a.h * 2, a.w * 2, 3);
             const size_t out_plane = size_t(result.h) * result.w * 3;
-            for (int start = 0; start < a.t; start += 4) {
-                auto slice = a.frame_slice(start, std::min(4, a.t - start));
+            for (int start = 0; start < a.t; start += highres_frames) {
+                auto slice = a.frame_slice(start, std::min(highres_frames, a.t - start));
                 Buffer up_stats;
                 auto up = expand(std::move(slice), key + ".upsamplers.0", 1, false, &up_stats);
                 auto rgb = finish_decode(std::move(up), up_stats);

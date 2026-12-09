@@ -24,6 +24,10 @@ class Weights {
     bool contains(const std::string& key) const {
         return entries.contains(key);
     }
+    size_t mapped_bytes() const {
+        return length;
+    }
+    void release_pages() const;
     size_t size() const {
         return entries.size();
     }

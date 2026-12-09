@@ -5,7 +5,7 @@
 struct ConvPlan;
 class Vae {
   public:
-    Vae(Compute&, const Weights&, bool reference_vae_order = false);
+    Vae(Compute&, const Weights&, bool reference_vae_order = false, size_t allowance = SIZE_MAX);
     ~Vae();
     // First slice has 4n+1 pixels. Continuing slices have 4n pixels.
     Tensor encode(const Tensor& pixels, bool first);
@@ -22,6 +22,7 @@ class Vae {
 
   private:
     bool stream_tail = false, pair_full_tiles = false;
+    int highres_frames = 4;
     Compute& gpu;
     DeviceWeights weights;
     std::map<std::string, Tensor> tails;

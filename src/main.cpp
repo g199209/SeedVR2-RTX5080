@@ -23,7 +23,7 @@ int main(int argc, char** argv) try {
     if (argc < 3) {
         std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision nvfp4|int8] [--mode "
                      "fast|reference] [--chunk 13] "
-                     "[--tile 768] [--seed 42] [--models DIR]\n"
+                     "[--tile 768] [--seed 42] [--models DIR] [--segment-frames N]\n"
                      "       seedvr2 inspect CHECKPOINT\n";
         return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
     }
@@ -46,7 +46,11 @@ int main(int argc, char** argv) try {
             opts.tile = integer<int>(value);
         else if (key == "--seed")
             opts.seed = integer<uint32_t>(value);
-        else if (key == "--models")
+        else if (key == "--segment-frames") {
+            opts.segment_frames = integer<int>(value);
+            if (opts.segment_frames < 1)
+                throw std::runtime_error("segment-frames must be positive");
+        } else if (key == "--models")
             opts.models = value;
         else
             throw std::runtime_error("unknown option: " + std::string(key));

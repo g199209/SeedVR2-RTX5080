@@ -231,7 +231,7 @@ __global__ void average_text(Brain* out, const Brain* src, int count, int n) {
         out[i] = sum / count;
     }
 }
-Dit::Dit(Compute& g, const Weights& f, size_t max_tokens) : gpu(g), weights(f, true) {
+Dit::Dit(Compute& g, const Weights& f, size_t max_tokens, size_t allowance) : gpu(g), weights(f, true) {
     Tensor e(1, 1, 1, 256);
     std::vector<Brain> time(256);
     for (int i = 0; i < 128; ++i) {
@@ -250,6 +250,7 @@ Dit::Dit(Compute& g, const Weights& f, size_t max_tokens) : gpu(g), weights(f, t
     text = linear(g, weights, context, "txt_in");
     size_t avail, total;
     GPU(cudaMemGetInfo(&avail, &total));
+    avail = std::min(avail, allowance);
     size_t reserve = (1200ull << 20) + max_tokens * 3072 * 2 * 8;
     size_t bytes = f["blocks.0.mlp.vid.proj_in.weight"].bytes.size() * 6 + 4 * 1024 * 1024;
     resident = avail > reserve ? std::min<size_t>(36, (avail - reserve) / bytes) : 0;

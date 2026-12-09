@@ -1,17 +1,15 @@
+#include "device_budget.cuh"
 #include "dit.cuh"
 #include "image.cuh"
 #include "pipeline.hpp"
 #include "vae.cuh"
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <fstream>
 #include <iostream>
-#include <limits>
-#include <sys/mman.h>
+#include <optional>
 #include <unistd.h>
+#include <vector>
 namespace fs = std::filesystem;
 namespace {
 constexpr int H = 1536, W = 2688, LH = H / 8, LW = W / 8, overlap = 64;
@@ -31,72 +29,12 @@ class Timer {
         std::cerr << "total " << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
     }
 };
-// Seekable clip intermediates use anonymous, file-backed storage, reclaimed on exit.
-class Scratch {
-    FILE* file = std::tmpfile();
-    size_t length = 0;
-    void* mapping = nullptr;
-
-  public:
-    Scratch() {
-        if (!file)
-            throw std::runtime_error("cannot create scratch file");
-    }
-    Scratch(const Scratch&) = delete;
-    ~Scratch() {
-        if (mapping)
-            munmap(mapping, length);
-        if (file)
-            fclose(file);
-    }
-    void append(const std::vector<uint8_t>& v) {
-        if (std::fwrite(v.data(), 1, v.size(), file) != v.size())
-            throw std::runtime_error("scratch write failed");
-        length += v.size();
-    }
-    void map(size_t bytes = 0) {
-        if (bytes) {
-            std::ifstream info("/proc/meminfo");
-            std::string field, line;
-            size_t kib = 0;
-            while (info >> field) {
-                if (field == "MemAvailable:") {
-                    info >> kib;
-                    break;
-                }
-                std::getline(info, line);
-            }
-            if (bytes <= 12ull * 1024 * 1024 * 1024 && bytes <= kib * 1024ull / 3) {
-                void* ptr =
-                    mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (ptr != MAP_FAILED) {
-                    length = bytes;
-                    mapping = ptr;
-                    madvise(ptr, bytes, MADV_HUGEPAGE);
-                    return;
-                }
-            }
-        }
-        if (bytes) {
-            int err = posix_fallocate(fileno(file), 0, bytes);
-            if (err)
-                throw std::runtime_error("cannot allocate video scratch: " +
-                                         std::string(strerror(err)));
-            length = bytes;
-        }
-        if (fflush(file))
-            throw std::runtime_error("scratch flush failed");
-        auto ptr = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
-        if (ptr == MAP_FAILED)
-            throw std::runtime_error("scratch mmap failed");
-        mapping = ptr;
-    }
-    template <class T> T* at(size_t i = 0) {
-        return static_cast<T*>(mapping) + i;
-    }
+struct HostFrame {
+    std::unique_ptr<uint8_t[]> rgb;
+    Timing timing;
 };
-// A bounded staging ring makes the DMA source/destination pinned even when
-// long shots spill to file-backed scratch. Events protect the two reused slots.
+using Frames = std::vector<HostFrame>;
+// Reuse two pinned DMA slots for tile transfers.
 class TransferRing {
     struct Slot {
         void* host = nullptr;
@@ -163,25 +101,25 @@ __global__ void pixels_to_half(half* out, const uint8_t* src, int n) {
     if (i < n)
         out[i] = float(src[i]) * (2.f / 255) - 1.f;
 }
-Tensor tile_pixels(Scratch& ref, TransferRing& transfers, int start, int count, int frames, Tile a) {
+Tensor tile_pixels(const Frames& ref, TransferRing& transfers, int start, int count, int frames,
+                   Tile a) {
     Tensor x(count, a.h, a.w, 3);
     Buffer bytes(x.size());
     size_t pitch = a.w * 3;
     size_t per = size_t(a.h) * pitch;
     for (int first = 0; first < count; first += 4) {
         int length = std::min(4, count - first);
-        transfers.upload(
-            bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per, [&](uint8_t* dst) {
-                for (int i = 0; i < length; ++i) {
-                    auto* src =
-                        ref.at<uint8_t>(size_t(std::min(start + first + i, frames - 1)) * frame_bytes +
-                                        (a.y * W + a.x) * 3);
-                    for (int y = 0; y < a.h; ++y) {
-                        std::memcpy(dst, src + size_t(y) * W * 3, pitch);
-                        dst += pitch;
-                    }
-                }
-            });
+        transfers.upload(bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per,
+                         [&](uint8_t* dst) {
+                             for (int i = 0; i < length; ++i) {
+                                 auto* src = ref.at(std::min(start + first + i, frames - 1)).rgb.get() +
+                                             (a.y * W + a.x) * 3;
+                                 for (int y = 0; y < a.h; ++y) {
+                                     std::memcpy(dst, src + size_t(y) * W * 3, pitch);
+                                     dst += pitch;
+                                 }
+                             }
+                         });
     }
     pixels_to_half<<<grid(x.size()), 256>>>(x.data(), bytes.as<uint8_t>(), x.size());
     return x;
@@ -257,57 +195,31 @@ class PartialOutput {
         fs::remove(tmp, ec);
     }
 };
-} // namespace
-void restore(const Options& options) {
-    if (fs::exists(options.output))
-        throw std::runtime_error("output already exists: " + options.output.string());
-    Timer timer;
-    PartialOutput tmp(options.output);
-    Weights vae_file(options.models / vae_name),
-        dit_file(options.models / (options.nvfp4 ? fp4_name : int8_name));
-    validate_vae_schema(vae_file);
-    validate_dit_schema(dit_file, options.nvfp4);
-    VideoInput input(options.input);
+class Stream {
+    const Options& options;
+    const DeviceUsage& usage;
+    VideoInput& input;
+    const fs::path& destination;
+    Timer& timer;
+    Weights vae_weights, dit_weights;
     Compute gpu;
-    Scratch refs;
-    std::vector<uint8_t> host(frame_bytes);
-    auto matrix = color_matrix(input.format->streams[input.video]->codecpar);
-    input.read([&](const AVFrame& frame) {
-        Buffer rgb = resize_frame(
-            frame, matrix, options.reference_mode ? ChromaFilter::bicubic : ChromaFilter::bilinear);
-        GPU(cudaMemcpy(host.data(), rgb.storage.get(), frame_bytes, cudaMemcpyDeviceToHost));
-        refs.append(host);
-    });
-    refs.map();
-    if (input.timing.size() > size_t(std::numeric_limits<int>::max() - 3))
-        throw std::runtime_error("too many frames");
-    int frames = static_cast<int>(input.timing.size());
-    // ceil((frames-1)/4)+1 including singleton clips.
-    int latents = (frames - 1 + 3) / 4 + 1;
-    if (size_t(latents) * LH * LW * 16 > std::numeric_limits<int>::max())
-        throw std::runtime_error("shot exceeds native latent index range");
     std::vector<Tile> tiles;
-    size_t tile_samples = 0;
-    for (int y = 0; y < H; y += options.tile - overlap)
-        for (int x = 0; x < W; x += options.tile - overlap) {
-            Tile a{y, x, std::min(options.tile, H - y), std::min(options.tile, W - x), tile_samples};
-            if ((y && a.h <= overlap) || (x && a.w <= overlap))
-                continue;
-            tiles.push_back(a);
-            tile_samples += size_t(frames) * a.h * a.w * 3;
-        }
-    std::cerr << "frames=" << frames << " latents=" << latents << " tiles=" << tiles.size()
-              << " precision=" << (options.nvfp4 ? "nvfp4" : "int8")
-              << " mode=" << (options.reference_mode ? "reference" : "fast") << '\n';
-    timer.stage("NVDEC + Lanczos");
-    Tensor encoded(latents, LH, LW, 16);
-    {
-        Vae vae(gpu, vae_file, options.reference_mode);
+    size_t tile_elements = 0;
+    Frames refs;
+    std::optional<DeviceBudget> device;
+    size_t workspace_per_frame = 0;
+    int capacity = 0;
+    int64_t written_frames = 0;
+
+    Tensor encode(int frames, int latents, bool compact) {
+        Tensor result(latents, LH, LW, 16);
+        Vae vae(gpu, vae_weights, options.reference_mode, compact ? 0 : device->available());
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4);
-        Buffer acc(encoded.size() * 4), den(LH * LW * 4);
-        GPU(cudaMemsetAsync(acc.storage.get(), 0, encoded.size() * 4));
-        GPU(cudaMemsetAsync(den.storage.get(), 0, LH * LW * 4));
+        Buffer acc(result.size() * sizeof(float)), den(LH * LW * sizeof(float));
+        GPU(cudaMemsetAsync(acc.storage.get(), 0, result.size() * sizeof(float)));
+        GPU(cudaMemsetAsync(den.storage.get(), 0, LH * LW * sizeof(float)));
         for (auto a : tiles) {
+            device->verify();
             Tile small{a.y / 8, a.x / 8, a.h / 8, a.w / 8, 0};
             int batch = vae.latent_batch_limit(a.h, a.w);
             for (int f = 0; f < latents;) {
@@ -320,45 +232,45 @@ void restore(const Options& options) {
                 f += length;
             }
         }
-        finish_blend<<<grid(encoded.size()), 256>>>(encoded.data(), acc.as<float>(), den.as<float>(),
-                                                    LH * LW, 16, encoded.size());
+        finish_blend<<<grid(result.size()), 256>>>(result.data(), acc.as<float>(), den.as<float>(),
+                                                   LH * LW, 16, result.size());
+        return result;
     }
-    timer.stage("VAE encode");
-    Tensor merged(latents, LH, LW, 16);
-    {
+    Tensor denoise(const Tensor& encoded, bool compact) {
         int chunk = (options.chunk - 1) / 4 + 1, ov = std::min(2, chunk - 1);
-        Dit model(gpu, dit_file, size_t(std::min(chunk, latents)) * LH * LW / 4);
+        Tensor merged(encoded.t, LH, LW, 16);
+        Dit model(gpu, dit_weights, size_t(std::min(chunk, encoded.t)) * LH * LW / 4,
+                  compact ? 0 : device->available());
         std::map<int, Noise> noise;
-        for (int f = 0; f < latents; f += chunk - ov) {
-            int length = std::min(chunk, latents - f);
+        for (int f = 0; f < encoded.t; f += chunk - ov) {
+            device->verify();
+            int length = std::min(chunk, encoded.t - f);
             auto& sample = noise[length];
             if (!sample.samples.storage)
                 sample = normal_noise(length, LH, LW, options.seed);
             auto out = model.denoise(encoded.frame_slice(f, length), sample);
-            merge_chunks<<<grid(out.size()), 256>>>(merged.frame_slice(f, length).data(), out.data(),
-                                                    out.size(), LH * LW * 16,
+            auto target = merged.frame_slice(f, length);
+            merge_chunks<<<grid(out.size()), 256>>>(target.data(), out.data(), out.size(), LH * LW * 16,
                                                     f ? std::min(ov, length) : 0);
-            if (f + length == latents)
+            if (f + length == encoded.t)
                 break;
         }
+        return merged;
     }
-    encoded = {};
-    timer.stage("DiT + merge");
-    Scratch tiles_out;
-    tiles_out.map(tile_samples * 2);
-    {
-        Vae vae(gpu, vae_file, options.reference_mode);
+    void decode(const Tensor& merged, int frames, half* decoded, bool compact) {
+        Vae vae(gpu, vae_weights, options.reference_mode, compact ? 0 : device->available());
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
         for (auto a : tiles) {
+            device->verify();
             int batch = vae.latent_batch_limit(a.h, a.w);
-            for (int f = 0; f < latents;) {
-                int length = f ? std::min(batch, latents - f) : 1;
+            for (int f = 0; f < merged.t;) {
+                int length = f ? std::min(batch, merged.t - f) : 1;
                 auto y = vae.decode(tile_latent(merged, f, a, length), f == 0);
                 int first = f ? 4 * f - 3 : 0, count = std::min(frames - first, y.t);
                 size_t per = size_t(a.h) * a.w * 3;
                 for (int start = 0; start < count; start += 4) {
                     int take = std::min(4, count - start);
-                    transfers.download(tiles_out.at<half>(a.offset + size_t(first + start) * per),
+                    transfers.download(decoded + a.offset * frames + size_t(first + start) * per,
                                        y.data() + size_t(start) * per, take * per * sizeof(half));
                 }
                 f += length;
@@ -366,11 +278,8 @@ void restore(const Options& options) {
         }
         transfers.finish();
     }
-    merged = {};
-    timer.stage("VAE decode");
-    {
-        VideoOutput output(tmp.path(), input);
-        size_t features_bytes = tile_samples / frames * sizeof(half);
+    void write(VideoOutput& output, const half* tiles_out, int frames) {
+        size_t features_bytes = tile_elements * sizeof(half);
         Buffer stage(features_bytes + frame_bytes);
         TransferRing transfers(features_bytes + frame_bytes);
         Buffer ref;
@@ -380,14 +289,16 @@ void restore(const Options& options) {
         Tensor decoded(1, H, W, 3);
         for (int f = 0; f < frames; ++f) {
             GPU(cudaMemsetAsync(acc.storage.get(), 0, frame_bytes * 4));
+            if (f % 16 == 0)
+                device->verify();
             transfers.upload(stage.storage.get(), features_bytes + frame_bytes, [&](uint8_t* dst) {
                 for (auto a : tiles) {
                     size_t elements = size_t(a.h) * a.w * 3;
-                    std::memcpy(dst, tiles_out.at<half>(a.offset + size_t(f) * elements),
+                    std::memcpy(dst, tiles_out + a.offset * frames + size_t(f) * elements,
                                 elements * sizeof(half));
                     dst += elements * sizeof(half);
                 }
-                std::memcpy(dst, refs.at<uint8_t>(size_t(f) * frame_bytes), frame_bytes);
+                std::memcpy(dst, refs[f].rgb.get(), frame_bytes);
             });
             auto* data = stage.as<half>();
             for (auto a : tiles) {
@@ -400,14 +311,131 @@ void restore(const Options& options) {
                                                      H * W, 3, frame_bytes);
             auto rgb = lab_transfer(gpu, decoded, ref);
             auto surface = output.frame();
-            surface->pts = input.timing[f].pts;
-            surface->duration = input.timing[f].duration;
+            surface->pts = refs[f].timing.pts;
+            surface->duration = refs[f].timing.duration;
             pack_nv12(rgb, *surface, {.2126f, .0722f, false});
             output.write(surface.get());
         }
-        output.finish();
     }
-    timer.stage("LAB + NVENC");
+    void start_segment() {
+        // Drop clean mmap pages before reserving the two full mappings in the RSS estimate.
+        vae_weights.release_pages();
+        dit_weights.release_pages();
+        capacity = budget::segment_capacity(budget::resident_bytes(),
+                                            vae_weights.mapped_bytes() + dit_weights.mapped_bytes(),
+                                            workspace_per_frame, options.chunk, options.segment_frames);
+        device.emplace(usage);
+        refs.reserve(capacity);
+        std::cerr << "segment capacity=" << capacity
+                  << " frame_workspace_MiB=" << workspace_per_frame * capacity / budget::MiB
+                  << " gpu_pool_available_MiB=" << device->available() / budget::MiB << '\n';
+    }
+    void process(VideoOutput& output) {
+        const int frames = static_cast<int>(refs.size()), latents = 1 + (frames + 2) / 4;
+        timer.stage("NVDEC + Lanczos");
+        // Both frame buffers count towards the same host budget. Allocate the
+        // decoded storage once and reuse it if a smaller GPU schedule is required.
+        auto decoded = std::make_unique_for_overwrite<half[]>(tile_elements * frames);
+        auto run = [&](const char* stage, auto work) {
+            try {
+                return work(false);
+            } catch (const DeviceMemoryError&) {
+                device->reclaim();
+                device->verify();
+                std::cerr << "switching " << stage << " to its low-memory schedule\n";
+                try {
+                    return work(true);
+                } catch (const DeviceMemoryError&) {
+                    throw std::runtime_error(std::string(stage) +
+                                             " cannot fit the 14 GiB device budget. Use a smaller tile "
+                                             "or chunk, or free GPU memory");
+                }
+            }
+        };
+        auto encoded =
+            run("VAE encode", [&](bool compact) { return encode(frames, latents, compact); });
+        timer.stage("VAE encode");
+        device->verify();
+        vae_weights.release_pages();
+        auto merged = run("DiT", [&](bool compact) { return denoise(encoded, compact); });
+        encoded = {};
+        timer.stage("DiT + merge");
+        device->verify();
+        dit_weights.release_pages();
+        run("VAE decode", [&](bool compact) { decode(merged, frames, decoded.get(), compact); });
+        merged = {};
+        timer.stage("VAE decode");
+        device->verify();
+        write(output, decoded.get(), frames);
+        timer.stage("LAB + NVENC");
+        device->verify();
+        written_frames += frames;
+        std::cerr << "segment frames=" << frames << " total written=" << written_frames << '\n';
+        refs.clear();
+        device.reset();
+    }
+
+  public:
+    Stream(const Options& opts, const DeviceUsage& usage, VideoInput& in, const fs::path& dst,
+           Timer& clock)
+        : options(opts), usage(usage), input(in), destination(dst), timer(clock),
+          vae_weights(opts.models / vae_name),
+          dit_weights(opts.models / (opts.nvfp4 ? fp4_name : int8_name)) {
+        validate_vae_schema(vae_weights);
+        validate_dit_schema(dit_weights, opts.nvfp4);
+        for (int y = 0; y < H; y += opts.tile - overlap)
+            for (int x = 0; x < W; x += opts.tile - overlap) {
+                Tile a{y, x, std::min(opts.tile, H - y), std::min(opts.tile, W - x), tile_elements};
+                if ((y && a.h <= overlap) || (x && a.w <= overlap))
+                    continue;
+                tiles.push_back(a);
+                tile_elements += size_t(a.h) * a.w * 3;
+            }
+    }
+    void run() {
+        VideoOutput output(destination, input);
+        auto matrix = color_matrix(input.format->streams[input.video]->codecpar);
+        workspace_per_frame = frame_bytes + tile_elements * sizeof(half);
+        std::cerr << "host_RSS_budget_MiB=16384 device_used_budget_MiB=14336 tiles=" << tiles.size()
+                  << " precision=" << (options.nvfp4 ? "nvfp4" : "int8") << '\n';
+        input.read(
+            [&](const AVFrame& frame) {
+                if (refs.empty())
+                    start_segment();
+                if (refs.size() % 16 == 0)
+                    device->verify();
+                {
+                    auto rgb = resize_frame(frame, matrix,
+                                            options.reference_mode ? ChromaFilter::bicubic
+                                                                   : ChromaFilter::bilinear);
+                    HostFrame host{std::make_unique_for_overwrite<uint8_t[]>(frame_bytes),
+                                   {frame.best_effort_timestamp, frame.duration}};
+                    GPU(cudaMemcpy(host.rgb.get(), rgb.storage.get(), frame_bytes,
+                                   cudaMemcpyDeviceToHost));
+                    refs.push_back(std::move(host));
+                }
+                if (refs.size() == size_t(capacity))
+                    process(output);
+            },
+            [&](AVPacket& pkt) { output.write_audio(pkt); });
+        if (!refs.empty())
+            process(output);
+        output.finish();
+        budget::check_host();
+    }
+};
+} // namespace
+void restore(const Options& options) {
+    if (options.output == "-")
+        throw std::runtime_error("output must be an MP4 file path");
+    if (fs::exists(options.output))
+        throw std::runtime_error("output already exists: " + options.output.string());
+    PartialOutput tmp(options.output);
+    Timer timer;
+    DeviceUsage usage;
+    VideoInput input(options.input);
+    Stream stream(options, usage, input, tmp.path(), timer);
+    stream.run();
     tmp.publish(options.output);
     timer.total();
 }

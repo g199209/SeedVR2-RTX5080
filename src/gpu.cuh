@@ -21,6 +21,10 @@ struct alignas(16) HalfVector {
 #include <memory>
 #include <stdexcept>
 
+class DeviceMemoryError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
 void check(cudaError_t, const char*);
 void check(cudnnStatus_t, const char*);
 void check(cublasStatus_t, const char*);
