@@ -57,13 +57,32 @@ void bandwidth() {
 }
 void vae_gemm(Compute& g, int ci, int co, bool reference) {
     // Use the release LD, temporal offsets and coefficient count for each transform.
-    const int n = reference ? 512 : 256, planes = reference ? 36 : 64;
+    const int n = reference ? 512 : (ci >= 256 ? 128 : 256), planes = reference ? 36 : 64;
     constexpr int frames = 4, taps = 3;
     int k = ci * taps, ld = (frames + taps - 1) * ci;
     // All three reference shapes use high-resolution feature maps.
     bool fp32 = !reference && ci > 256;
     Buffer u(size_t(planes) * co * k * sizeof(half)), v(size_t(planes) * n * ld * sizeof(half));
-    Buffer product(size_t(planes) * n * co * (fp32 ? sizeof(float) : sizeof(half)));
+    size_t product_bytes = fp32 ? sizeof(float) : sizeof(half);
+    Buffer product(size_t(planes) * n * co * (reference ? 1 : frames) * product_bytes);
+    int matrix_count = planes * frames;
+    Buffer device_pointers;
+    if (!reference) {
+        std::vector<void*> pointers(3 * matrix_count);
+        for (int plane = 0; plane < planes; ++plane) {
+            for (int frame = 0; frame < frames; ++frame) {
+                int i = plane * frames + frame;
+                pointers[i] = u.as<half>() + size_t(plane) * co * k;
+                pointers[matrix_count + i] = v.as<half>() + size_t(plane) * n * ld + frame * ci;
+                pointers[2 * matrix_count + i] =
+                    product.as<unsigned char>() +
+                    (size_t(frame) * planes + plane) * n * co * product_bytes;
+            }
+        }
+        device_pointers = Buffer(pointers.size() * sizeof(void*));
+        GPU(cudaMemcpy(device_pointers.storage.get(), pointers.data(), pointers.size() * sizeof(void*),
+                       cudaMemcpyHostToDevice));
+    }
     fill<<<grid(size_t(planes) * co * k), 256>>>(u.as<half>(), size_t(planes) * co * k);
     fill<<<grid(size_t(planes) * n * ld), 256>>>(v.as<half>(), size_t(planes) * n * ld);
     const float one = 1.f, zero = 0.f;
@@ -71,6 +90,14 @@ void vae_gemm(Compute& g, int ci, int co, bool reference) {
         std::string(reference ? "VAE F4" : "VAE F6") + " FP16 FP32-acc " + std::to_string(ci) + "x" +
             std::to_string(co),
         [&] {
+            if (!reference) {
+                auto ptr = device_pointers.as<void*>();
+                GPU(cublasGemmBatchedEx(g.blas, CUBLAS_OP_T, CUBLAS_OP_N, co, n, k, &one, ptr,
+                                        CUDA_R_16F, k, ptr + matrix_count, CUDA_R_16F, ld, &zero,
+                                        ptr + 2 * matrix_count, fp32 ? CUDA_R_32F : CUDA_R_16F, co,
+                                        matrix_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                return;
+            }
             for (int f = 0; f < frames; ++f)
                 GPU(cublasGemmStridedBatchedEx(
                     g.blas, CUBLAS_OP_T, CUBLAS_OP_N, co, n, k, &one, u.as<half>(), CUDA_R_16F, k,
