@@ -8,17 +8,17 @@ def ceil_div(n, divisor):
     return (n + divisor - 1) // divisor
 
 
-def tile_ops(h, w, first, precision):
+def tile_ops(h, w, first, vae):
     def conv(t, height, width, channels, output):
         m = (
             6
-            if precision == "int8"
+            if vae == "fast"
             and min(channels, output) >= 128
             and min(height, width) >= 48
             else 4
         )
         spatial_tiles = ceil_div(height, m) * ceil_div(width, m)
-        taps = 1 if precision == "int8" and first and t == 1 else 3
+        taps = 1 if vae == "fast" and first and t == 1 else 3
         return 2 * (m + 2) ** 2 * spatial_tiles * channels * output * taps * t
 
     t = 1 if first else 4
@@ -49,7 +49,7 @@ def tile_ops(h, w, first, precision):
     return enc, dec
 
 
-def count(frames, tile, chunk, precision="nvfp4"):
+def count(frames, tile, chunk, vae="fast"):
     latents = 1 + ceil_div(frames - 1, 4)
     stride = tile - 64
 
@@ -64,7 +64,7 @@ def count(frames, tile, chunk, precision="nvfp4"):
     for h in widths(1536):
         for w in widths(2688):
             for first, reps in ((True, 1), (False, latents - 1)):
-                a, b = tile_ops(h, w, first, precision)
+                a, b = tile_ops(h, w, first, vae)
                 enc += a * reps
                 dec += b * reps
     latent_window = 1 + (chunk - 1) // 4
@@ -93,7 +93,13 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=141)
     parser.add_argument("--tile", type=int, default=768)
     parser.add_argument("--chunk", type=int, default=13)
+    parser.add_argument("--vae", choices=("fast", "reference"), default="fast")
     parser.add_argument("--precision", choices=("nvfp4", "int8"), default="nvfp4")
+    parser.add_argument(
+        "--sm-mhz",
+        type=int,
+        help="Estimate contraction-only seconds at a fixed RTX 5080 clock",
+    )
     args = parser.parse_args()
     if (
         args.frames < 1
@@ -103,6 +109,17 @@ if __name__ == "__main__":
         parser.error(
             "expected positive frame count and supported CLI tile and chunk sizes"
         )
-    print(
-        json.dumps(count(args.frames, args.tile, args.chunk, args.precision), indent=2)
-    )
+    work = count(args.frames, args.tile, args.chunk, args.vae)
+    if args.sm_mhz is not None:
+        if args.sm_mhz <= 0:
+            parser.error("SM clock must be positive")
+        clock_ratio = args.sm_mhz / 2617
+        # NVIDIA Blackwell whitepaper Appendix B lists dense rates at boost clock.
+        vae_rate = 112.6e12 * clock_ratio
+        dit_rate = (900.4e12 if args.precision == "nvfp4" else 450.2e12) * clock_ratio
+        vae_seconds = (work["vae_encode_flops"] + work["vae_decode_flops"]) / vae_rate
+        dit_seconds = work["dit_projection_ops"] / dit_rate
+        work["contraction_lower_bound_seconds"] = dict(
+            vae=vae_seconds, dit=dit_seconds, combined=vae_seconds + dit_seconds
+        )
+    print(json.dumps(work, indent=2))

@@ -150,6 +150,8 @@ def quality(reference, output):
     scores = dict(
         frames=count,
         ssim=score,
+        worst_frame_ssim=min(frame_ssim),
+        worst_ssim_frame_0based=int(np.argmin(frame_ssim)),
         luma_psnr_dB=float(10 * np.log10(255**2 / mse)) if mse else None,
         luma_identical=bool(mse == 0),
         temporal_luma_mae=sum(deltas) / max(1, count - 1),
@@ -161,10 +163,16 @@ def main():
     p = argparse.ArgumentParser()
     for name in ("source", "reference", "output"):
         p.add_argument(name, type=Path)
-    p.add_argument(
+    comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument(
         "--floor-against",
         type=Path,
         help="Require each frame to match or exceed this encode against the same reference",
+    )
+    comparison.add_argument(
+        "--compare-against",
+        type=Path,
+        help="Report per-frame differences to this encode without enforcing a zero-loss floor",
     )
     p.add_argument(
         "--exact-pixels-against",
@@ -206,10 +214,11 @@ def main():
     scores, frames = quality(args.reference, args.output)
     scores.update(pts_match=True, streams=out)
     passed = True
-    if args.floor_against:
-        if timestamps(args.floor_against) != pts:
+    control = args.floor_against or args.compare_against
+    if control:
+        if timestamps(control) != pts:
             raise ValueError("quality floor video PTS differ from source")
-        _, floor = quality(args.reference, args.floor_against)
+        _, floor = quality(args.reference, control)
         checks = {}
         for metric, values in frames.items():
             # MSE is monotonic in the opposite direction to PSNR, including for identical frames.
@@ -222,6 +231,7 @@ def main():
                 samples=len(margins),
                 below_floor=len(misses),
                 min_margin=min(margins, default=None),
+                median_margin=float(np.median(margins)) if margins else None,
             )
             if misses:
                 # A temporal residual belongs to the later frame in the pair.
@@ -229,7 +239,28 @@ def main():
                     metric == "temporal_luma_mae"
                 )
                 passed = False
-        scores["per_frame_quality_floor"] = dict(passed=passed, metrics=checks)
+        finite_psnr = [
+            float(10 * np.log10(b / a))
+            for a, b in zip(frames["luma_mse"], floor["luma_mse"], strict=True)
+            if a and b
+        ]
+        scores["frame_psnr_delta_dB"] = dict(
+            min_finite=min(finite_psnr, default=None),
+            median_finite=float(np.median(finite_psnr)) if finite_psnr else None,
+            infinite_gains=sum(
+                a == 0 and b > 0
+                for a, b in zip(frames["luma_mse"], floor["luma_mse"], strict=True)
+            ),
+            infinite_losses=sum(
+                a > 0 and b == 0
+                for a, b in zip(frames["luma_mse"], floor["luma_mse"], strict=True)
+            ),
+        )
+        if args.floor_against:
+            scores["per_frame_quality_floor"] = dict(passed=passed, metrics=checks)
+        else:
+            scores["per_frame_comparison"] = checks
+            passed = True
     if args.exact_pixels_against:
         if timestamps(args.exact_pixels_against) != pts:
             raise ValueError("pixel comparison video PTS differ from source")
