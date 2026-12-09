@@ -51,6 +51,7 @@ Vae::Vae(Compute& g, const Weights& f, bool reference_vae_order, size_t allowanc
     available = std::min(available, allowance);
     highres_frames = available < (13ull << 30) ? 2 : 4;
     stream_tail = available < 10ull * 1024 * 1024 * 1024;
+    weights.cache_winograd_weights = !stream_tail;
     // Pair full-size tiles only with enough startup headroom for the larger temporal batch.
     pair_full_tiles = available >= (13ull << 30);
 }

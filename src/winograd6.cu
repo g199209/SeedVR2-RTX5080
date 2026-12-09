@@ -184,16 +184,17 @@ void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const
                const half* input_suffix) {
     const int ci = x.c;
     int kt = (!tail && y.t == 1) ? 1 : orig, k = kt * ci, tc = (y.t + kt - 1) * ci;
-    // Only the continuing filter is reused throughout a tile. Keep the folded
-    // first-frame filter local and evict the layout used by a previous tile size.
-    Buffer head;
-    auto& u = kt == orig ? weights.cache[key + "@F6"] : head;
+    // The folded head filter is local. Compact mode retains the original FP16
+    // weights and transforms one filter at a time.
+    Buffer local_filter;
+    auto& u = kt == orig && weights.cache_winograd_weights ? weights.cache[key + "@F6"] : local_filter;
     if (!u.storage) {
         weights.cache.erase(key + "@winograd");
         auto weight = weights.get(key + ".weight");
         u = Buffer(size_t(64) * y.c * k * 2);
         weights6<<<grid(size_t(y.c) * k), 256>>>(weight.as<half>(), u.as<half>(), ci, y.c, kt, orig);
-        weights.cache.erase(key + ".weight");
+        if (weights.cache_winograd_weights)
+            weights.cache.erase(key + ".weight");
     }
     auto bias = weights.get(key + ".bias");
     const int nx = (y.w + 5) / 6, tiles = nx * ((y.h + 5) / 6);

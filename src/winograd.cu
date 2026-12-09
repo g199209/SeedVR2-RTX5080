@@ -121,15 +121,17 @@ void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, c
     const int raw_kt = kt;
     if (!weights.reference_vae_order && !tail && x.t == 1)
         kt = 1;
-    Buffer head;
-    auto& u = kt == raw_kt ? weights.cache[key + "@winograd"] : head;
+    Buffer local_filter;
+    auto& u = kt == raw_kt && weights.cache_winograd_weights ? weights.cache[key + "@winograd"]
+                                                             : local_filter;
     int k = kt * x.c;
     if (!u.storage) {
         weights.cache.erase(key + "@F6");
         u = Buffer(size_t(36) * k * y.c * 2);
         auto raw = weights.get(key + ".weight");
         transform_weight<<<grid(k * y.c), 256>>>(raw.as<half>(), u.as<half>(), x.c, y.c, kt, raw_kt);
-        weights.cache.erase(key + ".weight");
+        if (weights.cache_winograd_weights)
+            weights.cache.erase(key + ".weight");
     }
     auto bias = weights.get(key + ".bias");
     int nx = (y.w + 3) / 4, tiles = nx * ((y.h + 3) / 4);

@@ -61,6 +61,7 @@ struct DeviceWeights {
     std::map<std::string, Buffer> cache;
     bool brain;
     bool reference_vae_order = false;
+    bool cache_winograd_weights = true;
     explicit DeviceWeights(const Weights& f, bool bf = false) : file(f), brain(bf) {}
     Buffer get(const std::string&);
     Buffer filter(const std::string&);
