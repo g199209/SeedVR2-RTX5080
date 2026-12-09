@@ -4,7 +4,7 @@ A C++23/CUDA video restoration CLI specialized for the standard SeedVR2-7B check
 
 ## Build and run
 
-The WSL2 preset uses Clang 21, nvcc 13.3, cuDNN 9.29, CMake, Ninja, yyjson and FFmpeg 9.1 development libraries. CMake downloads the pinned CUTLASS headers on first configuration.
+The WSL2 preset uses Clang 21, nvcc 13.3, cuDNN 9.29, NVML, CMake, Ninja, yyjson and FFmpeg 9.1 development libraries with NVDEC and NVENC support. CMake downloads the pinned CUTLASS headers on first configuration.
 
 ```sh
 cmake --preset rtx5080
@@ -12,7 +12,7 @@ cmake --build --preset rtx5080
 ./build/seedvr2 input.mp4 output.mp4
 ```
 
-The default is `--precision nvfp4 --mode fast --chunk 13 --tile 768 --seed 42`. It uses the standard 7B NVFP4 checkpoint, PyAV-compatible chroma reconstruction and the faster spatial Winograd transform. Use `--mode reference` with NVFP4 to reproduce the original native NVFP4 pixels. `--precision int8` selects the 7B ConvRot checkpoint. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
+The default is `--precision nvfp4 --mode fast --chunk 13 --tile 768 --seed 42`. It uses the standard 7B NVFP4 checkpoint, PyAV-compatible chroma reconstruction and the faster spatial Winograd transform. Use `--mode reference` with NVFP4 for the original native chroma filter and VAE arithmetic. `--precision int8` selects the 7B ConvRot checkpoint. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
 
 The default model directory is `./models`. Put the following files directly in that directory. The default loads the NVFP4 checkpoint. The INT8 option loads the ConvRot checkpoint.
 
@@ -33,21 +33,31 @@ The release checks the tensor shapes, dtypes and quantization scheme before deco
 ## Runtime
 
 1. NVDEC produces CUDA surfaces. In fast mode, CUDA applies bilinear chroma reconstruction at the H.264 sample location, converts to RGB8 and applies separable 2× Lanczos with an RGB8 intermediate, following ComfyUI's PyAV/Pillow input path. Reference mode uses the earlier native bicubic chroma filter.
-2. The causal VAE splits space into overlapping tiles and carries per-layer history through time. Fast VAE mode uses spatial Winograd F(6×6, 3×3) for larger feature maps and F(4×4, 3×3) on smaller shapes. It folds the repeated first-frame taps and batches the sliding temporal windows of a Winograd convolution in one cuBLAS call. The inverse transform writes the rounded residual and partial GroupNorm moments for the next layer. GroupNorm writes the final two activated frames directly into the next slice’s causal history. Reference VAE mode uses F(4×4, 3×3), the original temporal tap order and the original FP32 GroupNorm reduction tree. Both modes accumulate Winograd GEMMs in FP32. The bulk fast decoder fuses a continuing 1×1 projection, FP16 bias and spatiotemporal pixel shuffle in a CUTLASS epilogue.
+2. The causal VAE splits space into overlapping tiles and carries per-layer history through each temporal segment. Fast VAE mode uses spatial Winograd F(6×6, 3×3) for larger feature maps and F(4×4, 3×3) on smaller shapes. It folds the repeated first-frame taps and batches the sliding temporal windows of a Winograd convolution in one cuBLAS call. The inverse transform writes the rounded residual and partial GroupNorm moments for the next layer. GroupNorm writes the final two activated frames directly into the next slice’s causal history. Reference VAE mode uses F(4×4, 3×3), the original temporal tap order and the original FP32 GroupNorm reduction tree. Both modes accumulate Winograd GEMMs in FP32. The bulk fast decoder fuses a continuing 1×1 projection, FP16 bias and spatiotemporal pixel shuffle in a CUTLASS epilogue.
 3. NaDiT applies the 36 multimodal transformer blocks, including fixed text conditioning, alternating window layouts, partial 3D RoPE and one-step Euler. INT8 uses a regular 256-element Hadamard transform and per-token activation scaling. The video GEMM epilogue writes scaled, biased BF16 output directly. NVFP4 uses native block-scaled Tensor Core GEMM, exact E2M1 activation packing and cached cuBLASLt plans. The normalization kernel also computes per-row maxima, and MLP activation packing applies BF16 GELU. Both paths use BF16 hidden states. Windows of equal length share attention launches.
 4. The default DiT window spans 13 pixel frames, equivalent to four latent frames, with a two-latent-frame overlap. The engine merges these latents before decoding. It handles the first frame separately and crops final padding back to the input frame count.
 5. CUDA performs wavelet reconstruction and per-frame LAB histogram matching. NVENC encodes H.264 with preset P5 and constant QP 16. FFmpeg muxes the original audio packets.
 
-Fast VAE mode can process two consecutive latent frames together after the causal head. It uses four-pixel-frame slices at the high-resolution boundaries to limit live activations. The schedule considers tile area and available device memory when the VAE starts. The DiT window and its overlap are independent of this scheduling.
+### Long videos and memory budgets
 
-Encoder, DiT and decoder run in successive phases to share the 16 GB device. CUDA events protect two pinned staging slots during tile transfers. The implementation stages resized RGB8 frames in a temporary file. Decoded FP16 tiles use anonymous host memory when the clip fits the host-memory budget and file-backed scratch for larger clips. For the 141-frame workload, allow about 7 GB combined scratch in RAM and temporary storage. Runtime does not load Python, PyTorch or ComfyUI.
+The engine reads its input once and keeps one NVDEC, NVENC and MP4 muxer open for the full video. Each segment runs VAE encode, all 36 DiT blocks, VAE decode and color transfer. Completed frames go directly to the encoder with their source timing. The AAC stream is copied during demux. A streamable MP4 such as a faststart input can also be supplied on stdin.
+
+```sh
+./build/seedvr2 - output.mp4 < input-faststart.mp4
+./build/seedvr2 input.mp4 shorter-segments.mp4 --segment-frames 104
+```
+
+- **Host memory.** The CLI budgets 16 GiB for whole-process peak RSS. It assigns up to 8 GiB to resized RGB8 frames and decoded FP16 tiles together. At the default tile geometry each input frame needs 41,140,224 bytes for those buffers. At every segment boundary it accounts for current RSS, the two checkpoint mappings and a further 1 GiB for transfers and libraries. The automatic length is a multiple of the DiT temporal stride whenever it fits. This places the start of each segment on the original temporal grid and uses the regular padding and cropping at its end. With the default NVFP4 settings the stride is eight pixel frames and the full allowance gives **208 frames**. `--segment-frames N` requests that length when it fits. A multiple of eight preserves the default window phase. The last segment uses the actual remaining frames.
+- **Device memory.** The budget is **14 GiB of device-wide NVML memory.used**, including the desktop. After opening the video and compute contexts the CLI sets a physical size limit on a private CUDA memory pool for each segment. It reserves 768 MiB for allocations outside that pool. VAE temporal batches and DiT resident weights use the available allowance. The fast VAE can slice its high-resolution tail down to two pixel frames, and an allocation failure first reclaims completed CUDA allocations. If a smaller schedule is needed, VAE decode resumes at the active spatial tile. The compact VAE keeps original FP16 weights and transforms one convolution filter at a time. The runtime checks device-wide occupancy during inference and stops if another GPU job consumes its remaining headroom.
+- **Storage and boundaries.** Large frame and model buffers are bounded by the segment size. The engine writes only the output MP4, under a temporary name until publication. Normal MP4 tables grow with the packet count. Each segment starts with fresh VAE history and its own DiT windows. There is zero extra cross-segment overlap or replay. The DiT windows *within* each segment retain their original overlap. This has the same temporal-context tradeoff as processing independent clips, and the output can differ across a segment boundary.
 
 ## Reproduce validation
 
 The reference exporters use the reference ComfyUI installation's Python interpreter. Run the native checks in WSL. Pass paths in the operating system's own notation when the reference interpreter runs on Windows.
 
 ```sh
-cmake --build build --target validate_resize validate_vae validate_dit validate_fp4 bench_vae bench_roofline bench_nvfp4_gemm
+cmake --build build --target validate_resize validate_vae validate_dit validate_fp4 validate_budget bench_vae bench_roofline bench_nvfp4_gemm
+./build/validate_budget
 ```
 
 | Check | Generate the fixture | Native check |
@@ -59,10 +69,11 @@ cmake --build build --target validate_resize validate_vae validate_dit validate_
 
 Pass `--all-frames` to both resize tools to check chroma reconstruction throughout a clip, including sharp patterns and cuts.
 
-For an end-to-end run, the benchmarking helper records wall time and periodically samples the entire GPU's memory use. The comparison helper checks PTS and AAC payload/timestamps, then reports SSIM, luma PSNR and the mean absolute difference of consecutive luma residuals. These scores measure agreement with the specified reference encode.
+For an end-to-end run, the benchmarking helper records wall time, peak process RSS from Linux wait4, and device-wide NVML memory.used sampled every 50 ms on GPU 0. The comparison helper checks PTS and AAC payload/timestamps, then reports SSIM, luma PSNR and the mean absolute difference of consecutive luma residuals. These scores measure agreement with the specified reference encode.
 
 ```sh
-python tests/benchmark.py nvfp4.log ./build/seedvr2 input.mp4 output.mp4
+python3 tests/benchmark.py --check-budgets nvfp4.log ./build/seedvr2 input.mp4 output.mp4
+python3 tests/compare_video.py input.mp4 output.mp4
 python tests/compare_video.py input.mp4 reference.mp4 output.mp4 --compare-against full-nvfp4.mp4
 ./build/seedvr2 input.mp4 reference-mode.mp4 --mode reference
 python tests/compare_video.py input.mp4 reference.mp4 reference-mode.mp4 --exact-pixels-against full-nvfp4.mp4

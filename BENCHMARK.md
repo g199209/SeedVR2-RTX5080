@@ -1,5 +1,48 @@
 # RTX 5080 benchmark
 
+## Bounded streaming release
+
+The C++23/CUDA engine processes each temporal segment with the standard SeedVR2-7B NVFP4 DiT, the FP16 VAE and the same 2× spatial geometry. One decoder, encoder and muxer cover the entire input. Segment boundaries reset VAE history and the DiT window grid. The CLI writes resized frames, decoded tiles and latents to bounded RAM or VRAM. The only disk data written by inference is the output MP4.
+
+Wall time includes process startup and finalization. Peak RSS is Linux `wait4` high water for the native process. Peak VRAM is NVML v2 device-wide `memory.used` sampled every 50 ms on the WSL display GPU. Acceptance ceilings are 16,384 MiB and 14,336 MiB respectively.
+
+| Input and settings | Segment lengths | Wall time | Peak RSS, MiB | Peak VRAM, MiB |
+|---|---|---:|---:|---:|
+| 425 project frames, automatic segment length | 208 + 208 + 9 | 372.9 s | 9,901 | 13,560 |
+| Original shot_001, 24 fps | 141 | 123.1 s | 7,531 | 13,272 |
+| 200 project frames, explicit cut at 101 | 101 + 99 | 178.8 s | 7,059 | 13,224 |
+| Same 200 frames, cut on the temporal stride | 104 + 96 | 178.5 s | 7,109 | 13,598 |
+| 10-hour timeline, NVFP4 on stdin | 8 + 8 + 4 | 28.2 s | 6,020 | 12,774 |
+| Independent street clip, 10 fps | 64 + 64 + 13 | 129.2 s | 6,667 | 13,312 |
+| Stress clip with a separate 1,536 MiB CUDA allocation | 13 | 15.8 s | 6,017 | 12,859 |
+| Audio-free VFR, INT8 ConvRot | 5 + 1 | 13.0 s | 9,318 | 12,291 |
+
+The automatic 425-frame run used the same 208-frame capacity on all three segments, including the short tail. Its measured throughput was **1.14 frames/s**. Extrapolating that throughput to 10 hours at 24 fps gives **8.8 days** on this GPU.
+
+The 141-frame output MP4 matched the previous fused release byte-for-byte (SHA-256 `50aebd5bd75b8aca9b2eb088377891e30f016388944fc6e2402c6c6b2ac86711`). That run previously took 122.6 s and reached 15,840 MiB. On the modified engine the VAE encoder, DiT and VAE decoder took 29.2 s, 26.3 s and 64.5 s.
+
+With an explicit 101-frame cut, the 200-frame output scored 0.968736 mean SSIM against the earlier *continuous native NVFP4 output* of the same input. Frames 0–88 were identical in the SSIM test. At frame 101 (the first frame of segment two), SSIM was 0.955438. The minimum was 0.844629 at frame 141, where the input jumps back to the beginning of the project shot. Differences can extend beyond a segment boundary as the local temporal sampling grids change. The continuous baseline took 173.9 s and reached 15,876 MiB. The earlier cross-segment replay prototype took 253.7 s on this input.
+
+The VAE samples every four pixel frames and the default DiT windows advance by two latent frames. Choosing an independent segment length divisible by eight keeps both grids in phase across segments. Moving the explicit cut from 101 to 104 raised mean SSIM against continuous inference from 0.968736 to **0.984759**, worst-frame SSIM from 0.844629 to **0.944068**, and luma PSNR from 37.71 to **41.92 dB**. The mean SSIM over the first eight frames after the new cut was 0.972470. This rule depends only on the model geometry and memory allowance. At default settings the frame buffers fit 208 frames per segment.
+
+On the independent street footage, 64-frame aligned segments scored 0.973836 SSIM against the ComfyUI INT8 reference, compared with 0.975902 for continuous native NVFP4. The worst frame lost 0.020017 SSIM against that reference.
+
+In the GPU-pressure test the board already used 3,079 MiB before the CLI started. The segment pool had 9,984 MiB available. The compact VAE retained original FP16 weights and rebuilt the current Winograd filter as needed. The stress output scored 0.826728 SSIM against the ComfyUI INT8 reference. A retry test injected two consecutive CUDA allocation failures after the sixth decoded tile readback. Reference mode recovered at the active tile and matched every decoded Y, U and V byte of the native NVFP4 stress control (SHA-256 `55da8b8098baac795711a363c15992ecd6153c869a6e7a7868dab66837117713`).
+
+The long-timeline fixture has 20 video frames spaced 1,800 s apart and AAC through 36,000 s. Its last video PTS is 6,156,000,000 ticks at 1/180000. The integration run pipes the input through stdin, forces three independent segments and checks the output presentation interval, every video PTS and all 280,690 AAC packet payloads and timestamps. A separate planner check walks all 864,000 frames at 24 fps and 2,160,000 frames at 60 fps with partial final segments. Full-rate 10-hour model inference has not been timed.
+
+To generate a fresh sparse timeline and validate it on the current machine, run the following from the repository root. The FFmpeg-generated silent track has 281,251 AAC packets. Piping this file through the CLI took 27.0 s, peaked at 6,021 MiB RSS and 12,854 MiB GPU-wide, and preserved all video timestamps and AAC packets. The reader validates the NVDEC surface when an early stream probe has no decoded pixel format.
+
+```sh
+ffmpeg -n -v error -f lavfi -i 'testsrc2=size=1344x768:rate=1/1800' \
+  -f lavfi -i 'anullsrc=r=8000:cl=mono' -t 36000 -c:v libx264 -bf 0 \
+  -video_track_timescale 180000 -c:a aac -b:a 12k -movflags +faststart sparse.mp4
+TMPDIR=/nonexistent python3 tests/benchmark.py --check-budgets sparse.log \
+  ./build/seedvr2 - sparse-2x.mp4 --segment-frames 8 < sparse.mp4
+python3 tests/compare_video.py sparse.mp4 sparse-2x.mp4
+cmake --build build --target validate_budget && ./build/validate_budget
+```
+
 ## Fused VAE release
 
 On the 141-frame `shot_001`, the default native 7B NVFP4 engine took **122.6 s** from process launch to exit. The previous native release, commit `8d01383`, took **137.2 s** with the same hardware monitoring, or **1.12×** speedup. A separate uninstrumented baseline run took 134.0 s. The source, seed, target resolution (2688×1536), VAE tile geometry, FP16/FP32 VAE arithmetic, DiT checkpoint and all 17 four-latent DiT windows were fixed. The released runtime source is `d20a06d`. The measured executable SHA-256 is `f55304f149fba1eb47f9aefd02397d203c5c7da0acf883b4c02b7a2d1254b3f8`.
