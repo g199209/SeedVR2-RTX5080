@@ -205,12 +205,21 @@ __global__ void lab_rgb(const float* lab, uint8_t* rgb) {
     rgb[3 * i + 2] = encode_channel(.0556434f * x - .2040259f * y + 1.0572252f * z);
 }
 } // namespace
-ColorMatrix color_matrix(const AVCodecParameters* p) {
-    if (p->color_space == AVCOL_SPC_BT709)
-        return {.2126f, .0722f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
-    if (p->color_space == AVCOL_SPC_BT2020_NCL)
-        return {.2627f, .0593f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
-    return {.299f, .114f, p->color_range == AVCOL_RANGE_JPEG, p->chroma_location};
+ColorMatrix color_matrix(const AVCodecParameters* p, const AVFrame* frame) {
+    auto space = p->color_space;
+    auto range = p->color_range;
+    if (frame && p->format == AV_PIX_FMT_NONE) {
+        // A forward-only MP4 probe can finish before its first video packet.
+        if (space == AVCOL_SPC_UNSPECIFIED)
+            space = frame->colorspace;
+        if (range == AVCOL_RANGE_UNSPECIFIED)
+            range = frame->color_range;
+    }
+    if (space == AVCOL_SPC_BT709)
+        return {.2126f, .0722f, range == AVCOL_RANGE_JPEG, p->chroma_location};
+    if (space == AVCOL_SPC_BT2020_NCL)
+        return {.2627f, .0593f, range == AVCOL_RANGE_JPEG, p->chroma_location};
+    return {.299f, .114f, range == AVCOL_RANGE_JPEG, p->chroma_location};
 }
 Buffer resize_frame(const AVFrame& f, ColorMatrix matrix, ChromaFilter filter) {
     Buffer rgb(IW * IH * 3), horizontal(W * IH * 3), output(N * 3);

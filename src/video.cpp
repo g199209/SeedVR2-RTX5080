@@ -33,7 +33,7 @@ VideoInput::VideoInput(const std::filesystem::path& path) {
         auto* stream = format->streams[video];
         auto* p = stream->codecpar;
         if (p->codec_id != AV_CODEC_ID_H264 || p->width != 1344 || p->height != 768 ||
-            p->format != AV_PIX_FMT_YUV420P)
+            (p->format != AV_PIX_FMT_NONE && p->format != AV_PIX_FMT_YUV420P))
             throw std::runtime_error("input must be 1344x768 H.264 yuv420p");
         if (audio >= 0 && format->streams[audio]->codecpar->codec_id != AV_CODEC_ID_AAC)
             throw std::runtime_error("expected AAC audio");
@@ -84,6 +84,9 @@ void VideoInput::read(const std::function<void(const AVFrame&)>& consume,
             if (f->format != AV_PIX_FMT_CUDA || !f->hw_frames_ctx || f->width != 1344 ||
                 f->height != 768)
                 throw std::runtime_error("unexpected NVDEC frame");
+            const auto* surfaces = reinterpret_cast<const AVHWFramesContext*>(f->hw_frames_ctx->data);
+            if (surfaces->sw_format != AV_PIX_FMT_NV12)
+                throw std::runtime_error("expected an 8-bit 4:2:0 NVDEC surface");
             int64_t pts = f->best_effort_timestamp;
             if (pts == AV_NOPTS_VALUE || (previous != AV_NOPTS_VALUE && pts <= previous))
                 throw std::runtime_error("non-monotonic video timestamps");

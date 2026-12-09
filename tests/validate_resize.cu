@@ -19,7 +19,8 @@ int main(int argc, char** argv) try {
             return;
         if (!stream.read(reinterpret_cast<char*>(ref.data()), n))
             throw std::runtime_error("truncated RGB8 fixture");
-        auto buf = resize_frame(frame, color_matrix(input.format->streams[input.video]->codecpar));
+        auto buf =
+            resize_frame(frame, color_matrix(input.format->streams[input.video]->codecpar, &frame));
         GPU(cudaMemcpy(actual.data(), buf.storage.get(), n, cudaMemcpyDeviceToHost));
         double sum = 0, bias = 0;
         int mx = 0;

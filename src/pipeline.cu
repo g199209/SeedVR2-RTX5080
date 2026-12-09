@@ -398,7 +398,7 @@ class Stream {
     }
     void run() {
         VideoOutput output(destination, input);
-        auto matrix = color_matrix(input.format->streams[input.video]->codecpar);
+        auto* parameters = input.format->streams[input.video]->codecpar;
         workspace_per_frame = frame_bytes + tile_elements * sizeof(half);
         std::cerr << "host_RSS_budget_MiB=16384 device_used_budget_MiB=14336 tiles=" << tiles.size()
                   << " precision=" << (options.nvfp4 ? "nvfp4" : "int8") << '\n';
@@ -409,7 +409,7 @@ class Stream {
                 if (timing.size() % 16 == 0)
                     device->verify();
                 {
-                    auto rgb = resize_frame(frame, matrix,
+                    auto rgb = resize_frame(frame, color_matrix(parameters, &frame),
                                             options.reference_mode ? ChromaFilter::bicubic
                                                                    : ChromaFilter::bilinear);
                     GPU(cudaMemcpy(resized.get() + timing.size() * frame_bytes, rgb.storage.get(),
