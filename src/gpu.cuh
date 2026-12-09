@@ -49,7 +49,9 @@ struct DeviceWeights {
     Buffer get(const std::string&);
     Buffer filter(const std::string&);
 };
+struct FP4Dispatch;
 struct Compute {
+    std::shared_ptr<FP4Dispatch> fp4_dispatch;
     cudnnHandle_t dnn{};
     cublasHandle_t blas{};
     cublasLtHandle_t lt{};

@@ -21,12 +21,11 @@ __global__ void unpatch_step(half* out, const Brain* pred, const float* noise, i
     int token = (t * (h / 2) + y / 2) * (w / 2) + x / 2;
     out[i] = float(noise[i]) - float(pred[(token * 4 + (y % 2) * 2 + x % 2) * 16 + i % 16]);
 }
-__global__ void activate(Brain* x, int n, bool gelu) {
+__global__ void silu(Brain* x, int n) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) {
         float v = float(x[i]);
-        x[i] = gelu ? 0.5f * v * (1.f + tanhf(.7978845608f * v * (1.f + .044715f * v * v)))
-                    : v / (1.f + expf(-v));
+        x[i] = v / (1.f + expf(-v));
     }
 }
 using Reduce256 = cub::BlockReduce<float, 256>;
@@ -89,8 +88,8 @@ struct Branch {
             slice.w = std::min<size_t>(8192, x.rows() - start);
             slice.buf.storage = std::shared_ptr<void>(x.buf.storage, x.bf() + start * x.c);
             auto mid = projection(g, weights, norm(slice, 1), key + ".mlp." + side + ".proj_in");
-            activate<<<grid(mid.size()), 256>>>(mid.bf(), mid.size(), true);
-            residual(slice, projection(g, weights, mid, key + ".mlp." + side + ".proj_out"), 1);
+            residual(slice, projection_from_gelu(g, weights, mid, key + ".mlp." + side + ".proj_out"),
+                     1);
         }
     }
 };
@@ -204,7 +203,7 @@ Dit::Dit(Compute& g, const Weights& f, size_t max_tokens) : gpu(g), weights(f, t
     GPU(cudaMemcpy(e.bf(), time.data(), 512, cudaMemcpyHostToDevice));
     for (const char* k : {"emb_in.proj_in", "emb_in.proj_hid"}) {
         e = linear(g, weights, e, k);
-        activate<<<grid(e.size()), 256>>>(e.bf(), e.size(), false);
+        silu<<<grid(e.size()), 256>>>(e.bf(), e.size());
     }
     embedding = linear(g, weights, e, "emb_in.proj_out");
     Tensor context(1, 1, 58, 5120);
