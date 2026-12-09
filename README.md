@@ -33,10 +33,12 @@ The release checks the tensor shapes, dtypes and quantization scheme before deco
 ## Runtime
 
 1. NVDEC produces CUDA surfaces. In fast mode, CUDA applies bilinear chroma reconstruction at the H.264 sample location, converts to RGB8 and applies separable 2× Lanczos with an RGB8 intermediate, following ComfyUI's PyAV/Pillow input path. Reference mode uses the earlier native bicubic chroma filter.
-2. The causal VAE splits space into overlapping tiles and carries per-layer history through time. Fast VAE mode uses spatial Winograd F(6×6, 3×3) for larger feature maps and F(4×4, 3×3) on smaller shapes. It folds the repeated first-frame taps and fuses residual writes with GroupNorm statistics. Reference VAE mode uses F(4×4, 3×3), the original temporal tap order and the original FP32 GroupNorm reduction tree. Both modes accumulate Winograd GEMMs in FP32, coalesce channel reads and apply upsampler bias during pixel shuffle.
+2. The causal VAE splits space into overlapping tiles and carries per-layer history through time. Fast VAE mode uses spatial Winograd F(6×6, 3×3) for larger feature maps and F(4×4, 3×3) on smaller shapes. It folds the repeated first-frame taps and batches the sliding temporal windows of a Winograd convolution in one cuBLAS call. The inverse transform writes the rounded residual and partial GroupNorm moments for the next layer. GroupNorm writes the final two activated frames directly into the next slice’s causal history. Reference VAE mode uses F(4×4, 3×3), the original temporal tap order and the original FP32 GroupNorm reduction tree. Both modes accumulate Winograd GEMMs in FP32. The bulk fast decoder fuses a continuing 1×1 projection, FP16 bias and spatiotemporal pixel shuffle in a CUTLASS epilogue.
 3. NaDiT applies the 36 multimodal transformer blocks, including fixed text conditioning, alternating window layouts, partial 3D RoPE and one-step Euler. INT8 uses a regular 256-element Hadamard transform and per-token activation scaling. The video GEMM epilogue writes scaled, biased BF16 output directly. NVFP4 uses native block-scaled Tensor Core GEMM, exact E2M1 activation packing and cached cuBLASLt plans. The normalization kernel also computes per-row maxima, and MLP activation packing applies BF16 GELU. Both paths use BF16 hidden states. Windows of equal length share attention launches.
 4. The default DiT window spans 13 pixel frames, equivalent to four latent frames, with a two-latent-frame overlap. The engine merges these latents before decoding. It handles the first frame separately and crops final padding back to the input frame count.
 5. CUDA performs wavelet reconstruction and per-frame LAB histogram matching. NVENC encodes H.264 with preset P5 and constant QP 16. FFmpeg muxes the original audio packets.
+
+Fast VAE mode can process two consecutive latent frames together after the causal head. It uses four-pixel-frame slices at the high-resolution boundaries to limit live activations. The schedule considers tile area and available device memory when the VAE starts. The DiT window and its overlap are independent of this scheduling.
 
 Encoder, DiT and decoder run in successive phases to share the 16 GB device. CUDA events protect two pinned staging slots during tile transfers. The implementation stages resized RGB8 frames in a temporary file. Decoded FP16 tiles use anonymous host memory when the clip fits the host-memory budget and file-backed scratch for larger clips. For the 141-frame workload, allow about 7 GB combined scratch in RAM and temporary storage. Runtime does not load Python, PyTorch or ComfyUI.
 
@@ -51,7 +53,7 @@ cmake --build build --target validate_resize validate_vae validate_dit validate_
 | Check | Generate the fixture | Native check |
 |---|---|---|
 | First resized frame | `python tests/reference_resize.py INPUT.mp4 resized.rgb` | `build/validate_resize INPUT.mp4 resized.rgb` |
-| First and continuing VAE slices | `python tests/reference_vae.py COMFY_DIR VAE_FILE FIXTURES` | `build/validate_vae FIXTURES` |
+| First, continuing and paired VAE slices, plus the upsampler permutation | `python tests/reference_vae.py COMFY_DIR VAE_FILE FIXTURES` | `build/validate_vae FIXTURES` |
 | Nine-frame real crop | `python tests/reference_crop.py COMFY_DIR VAE_FILE INPUT.mp4 crop.f16` | Use the crop in the next row |
 | Projection, block 0 and full 7B latent | `python tests/reference_dit.py COMFY_DIR DIT_FILE FIXTURES --latent crop.f16` | `build/validate_dit DIT_FILE FIXTURES` |
 
