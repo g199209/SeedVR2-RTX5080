@@ -202,8 +202,20 @@ void VideoOutput::write_audio(AVPacket& pkt) {
 }
 void VideoOutput::drain() {
     auto pkt = packet_alloc();
+    const auto* source = input.format->streams[input.video];
     int rc;
     while ((rc = avcodec_receive_packet(encoder, pkt.get())) >= 0) {
+        // MP4 edit lists can end partway through the last coded frame. The
+        // encoder uses the source time base, so preserve that presentation end.
+        if (source->start_time != AV_NOPTS_VALUE && source->duration > 0 &&
+            pkt->pts >= source->start_time) {
+            auto remaining = source->duration - (pkt->pts - source->start_time);
+            auto duration = pkt->duration;
+            if (duration <= 0 && encoder->framerate.num > 0)
+                duration = av_rescale_q(1, av_inv_q(encoder->framerate), encoder->time_base);
+            if (remaining > 0 && remaining < duration)
+                pkt->duration = remaining;
+        }
         av_packet_rescale_ts(pkt.get(), encoder->time_base, video->time_base);
         pkt->stream_index = video->index;
         avcheck(av_interleaved_write_frame(format, pkt.get()), "mux H.264");
