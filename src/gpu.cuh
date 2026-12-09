@@ -75,6 +75,7 @@ int grid(size_t n);
 Tensor linear(Compute&, DeviceWeights&, const Tensor&, const std::string&);
 Tensor attention(Compute&, const Tensor&, const Tensor&, const Tensor&, int heads, bool brain = false);
 void add(Tensor& x, const Tensor& residual);
+Buffer finish_group_moments(const Buffer& partial, int frames, int tiles, int samples_per_group);
 Buffer add_with_moments(Tensor&, const Tensor& residual);
 Tensor group_norm(DeviceWeights&, const Tensor&, const std::string&, bool silu,
                   const Buffer& previous = {});

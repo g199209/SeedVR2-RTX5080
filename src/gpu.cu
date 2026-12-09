@@ -291,6 +291,12 @@ __global__ void finalize_stats(const float2* partial, float2* stats, int tiles, 
         stats[blockIdx.x] = make_float2(mu, rsqrtf(fmaxf(0.f, b / n - mu * mu) + 1e-6f));
     }
 }
+Buffer finish_group_moments(const Buffer& partial, int frames, int tiles, int samples_per_group) {
+    Buffer stats(size_t(frames) * 32 * sizeof(float2));
+    finalize_stats<<<frames * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles,
+                                         samples_per_group);
+    return stats;
+}
 template <int G>
 __global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const ChannelGroup<G>* w,
                           const ChannelGroup<G>* bias, const float2* stats, int pixels, bool silu) {

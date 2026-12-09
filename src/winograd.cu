@@ -111,9 +111,9 @@ __global__ void transform_output(const T* products, const half* bias, half* out,
 }
 } // namespace
 void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
-                   const half* tail, Tensor& y, int kt, int pad) {
+                   const half* tail, Tensor& y, int kt, int pad, WinogradOutput post) {
     if (!weights.reference_vae_order && x.c >= 128 && y.c >= 128 && x.h >= 48 && x.w >= 48) {
-        winograd6(g, weights, key, x, tail, y, kt, pad);
+        winograd6(g, weights, key, x, tail, y, kt, pad, post);
         return;
     }
     // At the causal head all temporal taps read the same first image.
@@ -159,5 +159,13 @@ void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, c
             else
                 emit(products.as<half>());
         }
+    }
+    if (post.residual) {
+        if (post.moments)
+            *post.moments = add_with_moments(y, *post.residual);
+        else
+            add(y, *post.residual);
+    } else if (post.moments) {
+        *post.moments = {};
     }
 }

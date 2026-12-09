@@ -104,13 +104,33 @@ __global__ void input6(const half* x, const half* tail, half* v, int first, int 
     else
         load6<false>(plane + ch, out, stride, y0, x0, h, w, ci);
 }
-template <class T>
+__global__ void temporal_matrices(void** matrices, const half* weights, const half* input,
+                                  void* products, int n, int co, int ci, int k, int row_stride,
+                                  int frames, int output_bytes) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, count = 64 * frames;
+    if (i >= count)
+        return;
+    int coefficient = i / frames, frame = i % frames;
+    matrices[i] = const_cast<half*>(weights + size_t(coefficient) * co * k);
+    matrices[count + i] = const_cast<half*>(input + size_t(coefficient) * n * row_stride + frame * ci);
+    matrices[2 * count + i] = static_cast<unsigned char*>(products) +
+                              (size_t(frame) * 64 + coefficient) * n * co * output_bytes;
+}
+// Each output tile owns its spatial pixels. Collect moments from the rounded
+// residual values; the following GroupNorm combines the per-tile FP32 sums.
+template <bool Residual, bool Moments, class T>
 __global__ void output6(const T* product, const half* bias, half* y, int first, int nx, int h, int w,
-                        int co) {
+                        int co, const half* skip, float2* partial, int tiles) {
     int ch = blockIdx.y * blockDim.x + threadIdx.x, tile = first + blockIdx.x;
     int stride = gridDim.x * co, y0 = tile / nx * 6, x0 = tile % nx * 6;
+    size_t plane = size_t(blockIdx.z) * h * w * co;
+    y += plane;
+    if constexpr (Residual)
+        skip += plane;
+    if constexpr (Moments)
+        partial += size_t(blockIdx.z) * 32 * tiles;
     float tmp[6][8];
-    const T* src = product + blockIdx.x * co + ch;
+    const T* src = product + (size_t(blockIdx.z) * 64 * gridDim.x + blockIdx.x) * co + ch;
     for (int r = 0; r < 8; ++r) {
         float a[8], b[6];
         for (int j = 0; j < 8; ++j)
@@ -119,18 +139,39 @@ __global__ void output6(const T* product, const half* bias, half* y, int first, 
         for (int j = 0; j < 6; ++j)
             tmp[j][r] = b[j];
     }
+    float sum = 0, squares = 0;
     for (int j = 0; j < 6; ++j) {
         float a[6];
         output_transform_1d(tmp[j], a);
-        for (int r = 0; r < 6; ++r)
-            if (x0 + j < w && y0 + r < h)
-                y[((size_t(y0 + r) * w + x0 + j) * co) + ch] = a[r] + float(bias[ch]);
+        for (int r = 0; r < 6; ++r) {
+            if (x0 + j >= w || y0 + r >= h)
+                continue;
+            size_t i = ((size_t(y0 + r) * w + x0 + j) * co) + ch;
+            half value = half(a[r] + float(bias[ch]));
+            if constexpr (Residual)
+                value = __hadd(value, skip[i]);
+            y[i] = value;
+            if constexpr (Moments) {
+                sum += float(value);
+                squares += float(value) * float(value);
+            }
+        }
+    }
+    if constexpr (Moments) {
+        int per = co / 32;
+        for (int step = 1; step < per; step *= 2) {
+            sum += __shfl_down_sync(0xffffffff, sum, step);
+            squares += __shfl_down_sync(0xffffffff, squares, step);
+        }
+        if (ch % per == 0)
+            partial[(ch / per) * tiles + tile] = make_float2(sum, squares);
     }
 }
 } // namespace
 void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
-               const half* tail, Tensor& y, int orig, int pad) {
-    int kt = (!tail && x.t == 1) ? 1 : orig, k = kt * x.c, tc = (x.t + kt - 1) * x.c;
+               const half* tail, Tensor& y, int orig, int pad, WinogradOutput post) {
+    const int ci = x.c;
+    int kt = (!tail && y.t == 1) ? 1 : orig, k = kt * ci, tc = (y.t + kt - 1) * ci;
     // Only the continuing filter is reused throughout a tile. Keep the folded
     // first-frame filter local and evict the layout used by a previous tile size.
     Buffer head;
@@ -139,31 +180,69 @@ void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const
         weights.cache.erase(key + "@winograd");
         auto weight = weights.get(key + ".weight");
         u = Buffer(size_t(64) * y.c * k * 2);
-        weights6<<<grid(size_t(y.c) * k), 256>>>(weight.as<half>(), u.as<half>(), x.c, y.c, kt, orig);
+        weights6<<<grid(size_t(y.c) * k), 256>>>(weight.as<half>(), u.as<half>(), ci, y.c, kt, orig);
         weights.cache.erase(key + ".weight");
     }
     auto bias = weights.get(key + ".bias");
-    int nx = (x.w + 5) / 6, tiles = nx * ((x.h + 5) / 6), batch = std::min(256, tiles);
+    const int nx = (y.w + 5) / 6, tiles = nx * ((y.h + 5) / 6);
+    // A bounded pointer batch lets all coefficient planes in a causal slice
+    // share their weights without expanding the overlapping temporal windows.
+    const int frames_per_batch = y.t <= 8 ? y.t : 1;
+    const int batch = std::min(frames_per_batch > 1 && ci >= 256 ? 128 : 256, tiles);
+    Buffer matrices;
+    if (frames_per_batch > 1)
+        matrices = Buffer(3 * 64 * frames_per_batch * sizeof(void*));
+    Buffer partial;
+    if (post.moments)
+        partial = Buffer(size_t(y.t) * 32 * tiles * sizeof(float2));
     // Keep the inverse-transform input in FP32 on deep channel reductions.
-    bool precise = x.c > 256;
+    bool precise = ci > 256;
     Buffer v(size_t(64) * batch * tc * 2),
-        product(size_t(64) * batch * y.c * (precise ? sizeof(float) : sizeof(half)));
+        product(size_t(64) * batch * y.c * frames_per_batch * (precise ? sizeof(float) : sizeof(half)));
     float one = 1, zero = 0;
     for (int first = 0; first < tiles; first += batch) {
         int n = std::min(batch, tiles - first);
-        int in_threads = std::min(x.c, 128), out_threads = std::min(y.c, 128);
-        input6<<<dim3(n, x.t + kt - 1, x.c / in_threads), in_threads>>>(
-            x.data(), tail, v.as<half>(), first, nx, x.h, x.w, x.c, kt - 1, pad);
-        for (int f = 0; f < y.t; ++f) {
-            GPU(cublasGemmStridedBatchedEx(
-                g.blas, CUBLAS_OP_T, CUBLAS_OP_N, y.c, n, k, &one, u.storage.get(), CUDA_R_16F, k,
-                size_t(y.c) * k, v.as<half>() + f * x.c, CUDA_R_16F, tc, size_t(n) * tc, &zero,
-                product.storage.get(), precise ? CUDA_R_32F : CUDA_R_16F, y.c, size_t(n) * y.c, 64,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        int in_threads = std::min(ci, 128), out_threads = std::min(y.c, 128);
+        input6<<<dim3(n, y.t + kt - 1, ci / in_threads), in_threads>>>(
+            x.data(), tail, v.as<half>(), first, nx, y.h, y.w, ci, kt - 1, pad);
+        if (frames_per_batch > 1 && (first == 0 || n != batch)) {
+            temporal_matrices<<<grid(64 * frames_per_batch), 256>>>(
+                matrices.as<void*>(), u.as<half>(), v.as<half>(), product.storage.get(), n, y.c, ci, k,
+                tc, frames_per_batch, precise ? 4 : 2);
+        }
+        for (int f = 0; f < y.t; f += frames_per_batch) {
+            if (frames_per_batch > 1) {
+                int count = 64 * frames_per_batch;
+                auto arrays = matrices.as<void*>();
+                GPU(cublasGemmBatchedEx(g.blas, CUBLAS_OP_T, CUBLAS_OP_N, y.c, n, k, &one, arrays,
+                                        CUDA_R_16F, k, arrays + count, CUDA_R_16F, tc, &zero,
+                                        arrays + 2 * count, precise ? CUDA_R_32F : CUDA_R_16F, y.c,
+                                        count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            } else {
+                GPU(cublasGemmStridedBatchedEx(
+                    g.blas, CUBLAS_OP_T, CUBLAS_OP_N, y.c, n, k, &one, u.storage.get(), CUDA_R_16F, k,
+                    size_t(y.c) * k, v.as<half>() + f * ci, CUDA_R_16F, tc, size_t(n) * tc, &zero,
+                    product.storage.get(), precise ? CUDA_R_32F : CUDA_R_16F, y.c, size_t(n) * y.c, 64,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            }
             auto emit = [&](auto* products) {
-                output6<<<dim3(n, y.c / out_threads), out_threads>>>(
-                    products, bias.as<half>(), y.data() + size_t(f) * y.w * y.h * y.c, first, nx, y.h,
-                    y.w, y.c);
+                size_t plane = size_t(f) * y.w * y.h * y.c;
+                auto issue = [&]<bool Residual, bool Moments>() {
+                    output6<Residual, Moments>
+                        <<<dim3(n, y.c / out_threads, frames_per_batch), out_threads>>>(
+                            products, bias.as<half>(), y.data() + plane, first, nx, y.h, y.w, y.c,
+                            Residual ? post.residual->data() + plane : nullptr,
+                            Moments ? partial.as<float2>() + size_t(f) * 32 * tiles : nullptr, tiles);
+                };
+                if (post.residual) {
+                    if (post.moments)
+                        issue.template operator()<true, true>();
+                    else
+                        issue.template operator()<true, false>();
+                } else if (post.moments)
+                    issue.template operator()<false, true>();
+                else
+                    issue.template operator()<false, false>();
             };
             if (precise)
                 emit(product.as<float>());
@@ -171,4 +250,6 @@ void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const
                 emit(product.as<half>());
         }
     }
+    if (post.moments)
+        *post.moments = finish_group_moments(partial, y.t, tiles, y.h * y.w * (y.c / 32));
 }
