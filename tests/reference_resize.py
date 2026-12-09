@@ -6,10 +6,13 @@ import av
 import numpy as np
 from PIL import Image
 
+from scale_geometry import scale_geometry
+
 parser = argparse.ArgumentParser()
 parser.add_argument("input")
 parser.add_argument("output")
 parser.add_argument("--all-frames", action="store_true")
+parser.add_argument("--scale", type=float, default=2.0)
 args = parser.parse_args()
 
 with av.open(args.input) as container, open(args.output, "wb") as output:
@@ -21,8 +24,14 @@ with av.open(args.input) as container, open(args.output, "wb") as output:
             rgb = np.clip(frame.to_ndarray(format="gbrpf32le") * 255, 0, 255).astype(
                 np.uint8
             )
-        resized = Image.fromarray(rgb).resize((2688, 1536), Image.Resampling.LANCZOS)
-        output.write(np.asarray(resized).tobytes())
+        content, aligned = scale_geometry(frame.width, frame.height, args.scale)
+        resized = Image.fromarray(rgb).resize(content, Image.Resampling.LANCZOS)
+        padded = np.pad(
+            np.asarray(resized),
+            ((0, aligned[1] - content[1]), (0, aligned[0] - content[0]), (0, 0)),
+            mode="edge",
+        )
+        output.write(padded.tobytes())
         count += 1
         if not args.all_frames:
             break

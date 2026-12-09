@@ -1,4 +1,5 @@
 #include "budget.hpp"
+#include "geometry.hpp"
 #include <iostream>
 
 namespace {
@@ -15,10 +16,23 @@ size_t storage_per_frame(int tile) {
 }
 void require(bool ok) {
     if (!ok)
-        throw std::runtime_error("segment budget check failed");
+        throw std::runtime_error("scale geometry or segment budget check failed");
 }
 } // namespace
 int main() try {
+    const auto landscape = FrameGeometry::scaled({962, 542}, 1.5);
+    require(landscape.content.width == 1444 && landscape.content.height == 814);
+    require(landscape.output.width == 1456 && landscape.output.height == 816);
+    for (auto scale : {1., 1.125, 2., 3.7, 4.}) {
+        for (int n = 2; n < 4096; n += 2) {
+            auto g = FrameGeometry::scaled({n, 4100 - n}, scale);
+            require(std::abs(g.content.width - n * scale) <= 1.0);
+            require(g.content.width % 2 == 0 && g.content.height % 2 == 0);
+            require(g.output.width % 16 == 0 && g.output.height % 16 == 0);
+            require(g.output.width >= g.content.width && g.output.width - g.content.width < 16);
+            require(g.output.height >= g.content.height && g.output.height - g.content.height < 16);
+        }
+    }
     auto normal = storage_per_frame(768);
     require(normal == 41140224);
     require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 0) == 208);
@@ -53,7 +67,8 @@ int main() try {
         refused = true;
     }
     require(refused);
-    std::cout << "RSS planning, window alignment and independent segments passed through 10h at 24 and "
+    std::cout << "Scale geometry, RSS planning, window alignment and independent segments passed "
+                 "through 10h at 24 and "
                  "60 fps.\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

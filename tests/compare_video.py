@@ -8,6 +8,8 @@ import re
 import subprocess
 import numpy as np
 
+from scale_geometry import scale_geometry
+
 
 def probe(path, entries, select=None):
     args = ["ffprobe", "-v", "error"]
@@ -70,7 +72,15 @@ def pixel_hash(path):
     return result.strip().removeprefix("SHA256=")
 
 
+def dimensions(path):
+    stream = probe(path, "stream=width,height", "v:0")["streams"][0]
+    return stream["width"], stream["height"]
+
+
 def quality(reference, output):
+    width, height = dimensions(output)
+    if dimensions(reference) != (width, height):
+        raise ValueError("quality reference/output dimensions differ")
     ssim = subprocess.run(
         [
             "ffmpeg",
@@ -126,7 +136,7 @@ def quality(reference, output):
     squares = []
     try:
         while True:
-            pair = [proc.stdout.read(2688 * 1536) for proc in procs]
+            pair = [proc.stdout.read(width * height) for proc in procs]
             if not all(pair):
                 if any(pair):
                     raise ValueError("reference/output frame counts differ")
@@ -173,6 +183,7 @@ def main():
         help="Quality reference for pixel comparisons",
     )
     p.add_argument("output", type=Path)
+    p.add_argument("--scale", type=float, default=2.0, help="Scale used by the CLI")
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument(
         "--floor-against",
@@ -206,11 +217,9 @@ def main():
         args.output,
         "stream=codec_name,width,height,nb_frames,duration,color_space,color_transfer",
     )["streams"]
-    if out[0]["codec_name"] != "h264" or (out[0]["width"], out[0]["height"]) != (
-        2688,
-        1536,
-    ):
-        raise ValueError(out)
+    _, expected = scale_geometry(*dimensions(args.source), args.scale)
+    if out[0]["codec_name"] != "h264" or dimensions(args.output) != expected:
+        raise ValueError(f"expected H.264 at {expected}, got {out}")
     if timestamps(args.output) != pts:
         raise ValueError("source/output video PTS differ")
     audio_streams = [

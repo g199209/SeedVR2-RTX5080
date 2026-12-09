@@ -1,6 +1,6 @@
 # SeedVR2 for RTX 5080
 
-A C++23/CUDA video restoration CLI specialized for the standard SeedVR2-7B checkpoint and RTX 5080. It reads 1344×768 H.264 8-bit SDR video in FFmpeg `yuv420p` format and writes 2688×1536 H.264 MP4. It preserves video PTS and copies the first AAC stream when present. Output uses limited-range BT.709 YUV with the sRGB transfer characteristic.
+A C++23/CUDA video restoration CLI specialized for the standard SeedVR2-7B checkpoint and RTX 5080. It reads H.264 8-bit SDR video in FFmpeg `yuv420p` format at the input stream’s resolution and writes a scaled H.264 MP4. It preserves video PTS and copies the selected AAC stream when present. Output uses limited-range BT.709 YUV with the sRGB transfer characteristic.
 
 ## Build and run
 
@@ -9,8 +9,10 @@ The WSL2 preset uses Clang 21, nvcc 13.3, cuDNN 9.29, NVML, CMake, Ninja, yyjson
 ```sh
 cmake --preset rtx5080
 cmake --build --preset rtx5080
-./build/seedvr2 input.mp4 output.mp4
+./build/seedvr2 input.mp4 output.mp4 --scale 1.5
 ```
+
+`--scale` accepts a finite number from **1.0 to 4.0** inclusive, default **2.0**. Each scaled picture dimension rounds to the nearest even pixel, with ties rounded up. The model and encoder then use dimensions rounded **up to multiples of 16**. The resized RGB picture extends its right and bottom edge pixels into that alignment area. The complete aligned frame goes through restoration, color transfer and encoding. For example, 962×542 at 1.5× gives a 1444×814 picture in a **1456×816** output. At 1× the engine restores at the input size with the same alignment rule.
 
 The default is `--precision nvfp4 --mode fast --chunk 13 --tile 768 --seed 42`. It uses the standard 7B NVFP4 checkpoint, PyAV-compatible chroma reconstruction and the faster spatial Winograd transform. Use `--mode reference` with NVFP4 for the original native chroma filter and VAE arithmetic. `--precision int8` selects the 7B ConvRot checkpoint. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
 
@@ -32,22 +34,22 @@ The release checks the tensor shapes, dtypes and quantization scheme before deco
 
 ## Runtime
 
-1. NVDEC produces CUDA surfaces. In fast mode, CUDA applies bilinear chroma reconstruction at the H.264 sample location, converts to RGB8 and applies separable 2× Lanczos with an RGB8 intermediate, following ComfyUI's PyAV/Pillow input path. Reference mode uses the earlier native bicubic chroma filter.
+1. NVDEC produces CUDA surfaces. In fast mode, CUDA applies bilinear chroma reconstruction at the H.264 sample location, converts to RGB8 and applies separable Lanczos at the requested scale with an RGB8 intermediate, following ComfyUI's PyAV/Pillow input path. Reference mode uses the earlier native bicubic chroma filter.
 2. The causal VAE splits space into overlapping tiles and carries per-layer history through each temporal segment. Fast VAE mode uses spatial Winograd F(6×6, 3×3) for larger feature maps and F(4×4, 3×3) on smaller shapes. It folds the repeated first-frame taps and batches the sliding temporal windows of a Winograd convolution in one cuBLAS call. The inverse transform writes the rounded residual and partial GroupNorm moments for the next layer. GroupNorm writes the final two activated frames directly into the next slice’s causal history. Reference VAE mode uses F(4×4, 3×3), the original temporal tap order and the original FP32 GroupNorm reduction tree. Both modes accumulate Winograd GEMMs in FP32. The bulk fast decoder fuses a continuing 1×1 projection, FP16 bias and spatiotemporal pixel shuffle in a CUTLASS epilogue.
 3. NaDiT applies the 36 multimodal transformer blocks, including fixed text conditioning, alternating window layouts, partial 3D RoPE and one-step Euler. INT8 uses a regular 256-element Hadamard transform and per-token activation scaling. The video GEMM epilogue writes scaled, biased BF16 output directly. NVFP4 uses native block-scaled Tensor Core GEMM, exact E2M1 activation packing and cached cuBLASLt plans. The normalization kernel also computes per-row maxima, and MLP activation packing applies BF16 GELU. Both paths use BF16 hidden states. Windows of equal length share attention launches.
-4. The default DiT window spans 13 pixel frames, equivalent to four latent frames, with a two-latent-frame overlap. The engine merges these latents before decoding. It handles the first frame separately and crops final padding back to the input frame count.
+4. The default DiT window spans 13 pixel frames, equivalent to four latent frames, with a two-latent-frame overlap. The engine merges these latents before decoding. It handles the first frame separately and emits exactly the input frame count.
 5. CUDA performs wavelet reconstruction and per-frame LAB histogram matching. NVENC encodes H.264 with preset P5 and constant QP 16. FFmpeg muxes the original audio packets.
 
 ### Long videos and memory budgets
 
-The engine reads its input once and keeps one NVDEC, NVENC and MP4 muxer open for the full video. Each segment runs VAE encode, all 36 DiT blocks, VAE decode and color transfer. Completed frames go directly to the encoder with their source timing. The AAC stream is copied during demux. A streamable MP4 such as a faststart input can also be supplied on stdin.
+The engine reads its input once and keeps one decoder, encoder and MP4 muxer open for the full video. Each segment runs VAE encode, all 36 DiT blocks, VAE decode and color transfer. Completed frames go directly to the encoder with their source timing. The AAC stream is copied during demux. A streamable MP4 such as a faststart input can also be supplied on stdin.
 
 ```sh
 ./build/seedvr2 - output.mp4 < input-faststart.mp4
 ./build/seedvr2 input.mp4 shorter-segments.mp4 --segment-frames 104
 ```
 
-- **Host memory.** The CLI budgets 16 GiB for whole-process peak RSS. It assigns up to 8 GiB to resized RGB8 frames and decoded FP16 tiles together. At the default tile geometry each input frame needs 41,140,224 bytes for those buffers. At every segment boundary it accounts for current RSS, the two checkpoint mappings and a further 1 GiB for transfers and libraries. The automatic length is a multiple of the DiT temporal stride whenever it fits. This places the start of each segment on the original temporal grid and uses the regular padding and cropping at its end. With the default NVFP4 settings the stride is eight pixel frames and the full allowance gives **208 frames**. `--segment-frames N` requests that length when it fits. A multiple of eight preserves the default window phase. The last segment uses the actual remaining frames.
+- **Host memory.** The CLI budgets 16 GiB for whole-process peak RSS. It assigns up to 8 GiB to resized RGB8 frames and decoded FP16 tiles together. At the 1344×768 → 2688×1536 benchmark geometry and default tile size each input frame needs 41,140,224 bytes for those buffers. At every segment boundary it accounts for current RSS, the two checkpoint mappings and a further 1 GiB for transfers and libraries. The automatic length is a multiple of the DiT temporal stride whenever it fits. This places the start of each segment on the original temporal grid and uses the regular padding and cropping at its end. With the default NVFP4 settings the stride is eight pixel frames. The full allowance at the benchmark geometry gives **208 frames**. Segment capacity is recalculated for the actual aligned output and tile overlap. `--segment-frames N` requests that length when it fits. A multiple of eight preserves the default window phase. The last segment uses the actual remaining frames.
 - **Device memory.** The budget is **14 GiB of device-wide NVML memory.used**, including the desktop. After opening the video and compute contexts the CLI sets a physical size limit on a private CUDA memory pool for each segment. It reserves 768 MiB for allocations outside that pool. VAE temporal batches and DiT resident weights use the available allowance. The fast VAE can slice its high-resolution tail down to two pixel frames, and an allocation failure first reclaims completed CUDA allocations. If a smaller schedule is needed, VAE decode resumes at the active spatial tile. The compact VAE keeps original FP16 weights and transforms one convolution filter at a time. The runtime checks device-wide occupancy during inference and stops if another GPU job consumes its remaining headroom.
 - **Storage and boundaries.** Large frame and model buffers are bounded by the segment size. The engine writes only the output MP4, under a temporary name until publication. Normal MP4 tables grow with the packet count. Each segment starts with fresh VAE history and its own DiT windows. There is zero extra cross-segment overlap or replay. The DiT windows *within* each segment retain their original overlap. This has the same temporal-context tradeoff as processing independent clips, and the output can differ across a segment boundary.
 
@@ -67,7 +69,7 @@ cmake --build build --target validate_resize validate_vae validate_dit validate_
 | Nine-frame real crop | `python tests/reference_crop.py COMFY_DIR VAE_FILE INPUT.mp4 crop.f16` | Use the crop in the next row |
 | Projection, block 0 and full 7B latent | `python tests/reference_dit.py COMFY_DIR DIT_FILE FIXTURES --latent crop.f16` | `build/validate_dit DIT_FILE FIXTURES` |
 
-Pass `--all-frames` to both resize tools to check chroma reconstruction throughout a clip, including sharp patterns and cuts.
+Pass the same `--scale N` to both resize tools and to `tests/compare_video.py` when validating a custom scale. Pass `--all-frames` to both resize tools to check chroma reconstruction throughout a clip, including sharp patterns and cuts.
 
 For an end-to-end run, the benchmarking helper records wall time, peak process RSS from Linux wait4, and device-wide NVML memory.used sampled every 50 ms on GPU 0. The comparison helper checks PTS and AAC payload/timestamps, then reports SSIM, luma PSNR and the mean absolute difference of consecutive luma residuals. These scores measure agreement with the specified reference encode.
 
@@ -83,6 +85,6 @@ python tests/compare_video.py input.mp4 reference.mp4 reference-mode.mp4 --exact
 
 The model architecture and reference fixtures follow the [ByteDance SeedVR implementation](https://github.com/ByteDance-Seed/SeedVR) and the [ComfyUI SeedVR implementation](https://github.com/Comfy-Org/ComfyUI/tree/master/comfy/ldm/seedvr).
 
-Run `build/bench_roofline` on an idle GPU to measure device copy bandwidth, FP16 Winograd GEMMs and the INT8 and NVFP4 projections including activation packing. `build/bench_nvfp4_gemm` times cuBLASLt candidates on the production video shapes and reports how many BF16 outputs differ from the default heuristic. `build/validate_fp4` checks midpoint rounding, BF16 GELU bounds and the fused projection against an explicitly materialized activation. Run `python tests/count_contractions.py --frames 141 --precision nvfp4 --mode fast --sm-mhz 3090` for the corresponding video projection and spatial Winograd operation counts. The comparison reports frame-level margins against the same ComfyUI reference, including the worst SSIM and luma PSNR margins. `--floor-against` enforces a zero-loss threshold. `--exact-pixels-against` compares SHA-256 over decoded Y, U and V bytes.
+Run `build/bench_roofline` on an idle GPU to measure device copy bandwidth, FP16 Winograd GEMMs and the INT8 and NVFP4 projections including activation packing. `build/bench_nvfp4_gemm` times cuBLASLt candidates on the production video shapes and reports how many BF16 outputs differ from the default heuristic. `build/validate_fp4` checks midpoint rounding, BF16 GELU bounds and the fused projection against an explicitly materialized activation. Run `python tests/count_contractions.py --frames 141 --precision nvfp4 --mode fast --sm-mhz 3090` for video projection and spatial Winograd operation counts at the original 2688×1536 benchmark geometry. The comparison reports frame-level margins against the same ComfyUI reference, including the worst SSIM and luma PSNR margins. `--floor-against` enforces a zero-loss threshold. `--exact-pixels-against` compares SHA-256 over decoded Y, U and V bytes.
 
 Full-shot A/B results, hardware counters, per-frame checks and the selected production settings are in the [RTX 5080 benchmark](BENCHMARK.md).
