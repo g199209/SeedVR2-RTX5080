@@ -21,7 +21,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc < 3) {
-        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision int8|nvfp4] [--chunk 13] "
+        std::cerr << "Usage: seedvr2 INPUT.mp4 OUTPUT.mp4 [--precision nvfp4|int8] [--chunk 13] "
                      "[--tile 768] [--seed 42] [--models DIR]\n"
                      "       seedvr2 inspect CHECKPOINT\n";
         return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;

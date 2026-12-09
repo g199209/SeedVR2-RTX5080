@@ -308,6 +308,65 @@ __global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const Ch
     }
     y[offset] = v;
 }
+// The FP4 quality reference sums the same eight elements in each CUDA lane
+// before reducing the block. Keep this FP32 summation order for every input.
+template <int G>
+__global__ void reference_group_stats(const half* x, float2* partial, int pixels, int tiles) {
+    constexpr int groups = 4;
+    int lane = threadIdx.x & 3, first_group = blockIdx.y * groups, frame = blockIdx.z;
+    float sums[groups]{}, squares[groups]{};
+    for (int j = 0; j < 8; ++j) {
+        int element = blockIdx.x * 2048 + j * 256 + threadIdx.x;
+        uint2 pack{};
+        if (element < pixels * G) {
+            size_t pixel = size_t(frame) * pixels + element / G;
+            auto* p = x + (pixel * 32 + first_group + lane) * G + (element % G / 4) * 4;
+            pack = *reinterpret_cast<const uint2*>(p);
+        }
+#pragma unroll
+        for (int g = 0; g < groups; ++g) {
+            unsigned lo = __shfl_sync(0xffffffff, pack.x, g, groups);
+            unsigned hi = __shfl_sync(0xffffffff, pack.y, g, groups);
+            unsigned word = (lane & 2) ? hi : lo;
+            float value = float(__ushort_as_half((lane & 1) ? word >> 16 : word));
+            sums[g] += value;
+            squares[g] += value * value;
+        }
+    }
+    __shared__ Reduce::TempStorage temp;
+#pragma unroll
+    for (int g = 0; g < groups; ++g) {
+        float a = Reduce(temp).Sum(sums[g]);
+        __syncthreads();
+        float b = Reduce(temp).Sum(squares[g]);
+        __syncthreads();
+        if (!threadIdx.x)
+            partial[(frame * 32 + first_group + g) * tiles + blockIdx.x] = make_float2(a, b);
+    }
+}
+static Buffer reference_moments(const Tensor& x) {
+    int pixels = x.h * x.w, n = pixels * (x.c / 32), tiles = (n + 2047) / 2048;
+    Buffer partial(size_t(x.t) * 32 * tiles * sizeof(float2)), stats(x.t * 32 * sizeof(float2));
+    auto launch = [&]<int G>() {
+        reference_group_stats<G>
+            <<<dim3(tiles, 8, x.t), 256>>>(x.data(), partial.as<float2>(), pixels, tiles);
+    };
+    switch (x.c) {
+    case 128:
+        launch.template operator()<4>();
+        break;
+    case 256:
+        launch.template operator()<8>();
+        break;
+    case 512:
+        launch.template operator()<16>();
+        break;
+    default:
+        throw std::runtime_error("unexpected reference norm width");
+    }
+    finalize_stats<<<x.t * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles, n);
+    return stats;
+}
 template <int G, bool Add> Buffer moments(const Tensor& x, const Tensor* residual) {
     using Pack = ChannelGroup<G>;
     int pixels = x.h * x.w, tiles = (pixels + 127) / 128;
@@ -341,7 +400,9 @@ Tensor group_norm(DeviceWeights& weights, const Tensor& x, const std::string& ke
     Tensor y(x.t, x.h, x.w, x.c);
     with_group_width(x.c, [&]<int G>() {
         using Pack = ChannelGroup<G>;
-        Buffer stats = previous.storage ? previous : moments<G, false>(x, nullptr);
+        Buffer stats = previous;
+        if (!stats.storage)
+            stats = weights.reference_vae_order ? reference_moments(x) : moments<G, false>(x, nullptr);
         normalize<G><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
             y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
             weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu);

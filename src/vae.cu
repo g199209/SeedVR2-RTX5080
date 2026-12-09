@@ -43,7 +43,8 @@ struct ConvPlan {
         cudnnDestroyConvolutionDescriptor(conv);
     }
 };
-Vae::Vae(Compute& g, const Weights& f) : gpu(g), weights(f) {
+Vae::Vae(Compute& g, const Weights& f, bool reference_vae_order) : gpu(g), weights(f) {
+    weights.reference_vae_order = reference_vae_order;
     size_t available, total;
     GPU(cudaMemGetInfo(&available, &total));
     stream_tail = available < 10ull * 1024 * 1024 * 1024;
@@ -163,7 +164,8 @@ Tensor Vae::resnet(const Tensor& x, const std::string& key, const Buffer& before
 Tensor Vae::resnets(Tensor x, const std::string& block, int count) {
     Buffer stats;
     for (int j = 0; j < count; ++j)
-        x = resnet(x, block + ".resnets." + std::to_string(j), stats, j + 1 < count ? &stats : nullptr);
+        x = resnet(x, block + ".resnets." + std::to_string(j), stats,
+                   !weights.reference_vae_order && j + 1 < count ? &stats : nullptr);
     return x;
 }
 Tensor Vae::mid(const Tensor& x, const std::string& key) {

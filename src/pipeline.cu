@@ -297,7 +297,7 @@ void restore(const Options& options) {
     timer.stage("NVDEC + Lanczos");
     Tensor encoded(latents, LH, LW, 16);
     {
-        Vae vae(gpu, vae_file);
+        Vae vae(gpu, vae_file, options.nvfp4);
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4);
         Buffer acc(encoded.size() * 4), den(LH * LW * 4);
         GPU(cudaMemsetAsync(acc.storage.get(), 0, encoded.size() * 4));
@@ -339,7 +339,7 @@ void restore(const Options& options) {
     Scratch tiles_out;
     tiles_out.map(tile_samples * 2);
     {
-        Vae vae(gpu, vae_file);
+        Vae vae(gpu, vae_file, options.nvfp4);
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
         for (auto a : tiles)
             for (int f = 0; f < latents; ++f) {

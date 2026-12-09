@@ -3,7 +3,7 @@
 #include <filesystem>
 struct Options {
     std::filesystem::path input, output, models;
-    bool nvfp4 = false;
+    bool nvfp4 = true;
     int chunk = 13, tile = 768;
     uint32_t seed = 42;
 };

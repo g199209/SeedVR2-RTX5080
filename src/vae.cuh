@@ -5,7 +5,7 @@
 struct ConvPlan;
 class Vae {
   public:
-    Vae(Compute&, const Weights&);
+    Vae(Compute&, const Weights&, bool reference_vae_order = true);
     ~Vae();
     // First slice has 4n+1 pixels. Continuing slices have 4n pixels.
     Tensor encode(const Tensor& pixels, bool first);

@@ -33,8 +33,8 @@ __global__ void transform_weight(const half* raw, half* u, int cin, int cout, in
     for (int row = 0; row < 3; ++row) {
         float g[3], v[6];
         for (int col = 0; col < 3; ++col) {
-            g[col] = 0;
-            for (int tap = depth; tap < depth + raw_kt / kt; ++tap)
+            g[col] = float(raw[(((out * cin + in) * raw_kt + depth) * 3 + row) * 3 + col]);
+            for (int tap = depth + 1; tap < depth + raw_kt / kt; ++tap)
                 g[col] += float(raw[(((out * cin + in) * raw_kt + tap) * 3 + row) * 3 + col]);
         }
         weight_1d(g, v);
@@ -48,22 +48,16 @@ __global__ void transform_weight(const half* raw, half* u, int cin, int cout, in
             u[(row * 6 + col) * size_t(total) + idx] = ucol[row];
     }
 }
-__global__ void transform_input(const half* x, const half* tail, half* v, int first, int count, int nx,
-                                int h, int w, int c, int t, int halo, int pad) {
-    int i = blockIdx.x * 128 + threadIdx.x, tc = (t + halo) * c;
-    if (i >= count * tc)
-        return;
-    int ch = i % c, frame = (i / c) % (t + halo), tile = first + i / tc;
-    int y0 = (tile / nx) * 4 - pad, x0 = (tile % nx) * 4 - pad;
-    const half* plane = frame < halo && tail ? tail + size_t(frame) * h * w * c
-                                             : x + size_t(max(0, frame - halo)) * h * w * c;
+template <bool Interior>
+__device__ __forceinline__ void transform_plane(const half* plane, half* v, int y0, int x0, int h,
+                                                int w, int c, int stride) {
     float tmp[6][6];
     for (int row = 0; row < 6; ++row) {
         float d[6], vrow[6];
         for (int col = 0; col < 6; ++col) {
             int y = y0 + row, xx = x0 + col;
-            d[col] = (unsigned(y) < unsigned(h) && unsigned(xx) < unsigned(w))
-                         ? float(plane[(size_t(y) * w + xx) * c + ch])
+            d[col] = (Interior || (unsigned(y) < unsigned(h) && unsigned(xx) < unsigned(w)))
+                         ? float(plane[(size_t(y) * w + xx) * c])
                          : 0.f;
         }
         input_1d(d, vrow);
@@ -74,8 +68,21 @@ __global__ void transform_input(const half* x, const half* tail, half* v, int fi
         float vcol[6];
         input_1d(tmp[col], vcol);
         for (int row = 0; row < 6; ++row)
-            v[size_t(row * 6 + col) * count * tc + i] = vcol[row];
+            v[size_t(row * 6 + col) * stride] = vcol[row];
     }
+}
+__global__ void transform_input(const half* x, const half* tail, half* v, int first, int nx, int h,
+                                int w, int c, int halo, int pad) {
+    int tile = first + blockIdx.x, frame = blockIdx.y, ch = blockIdx.z * blockDim.x + threadIdx.x;
+    int y0 = (tile / nx) * 4 - pad, x0 = (tile % nx) * 4 - pad;
+    const half* plane = frame < halo && tail ? tail + size_t(frame) * h * w * c
+                                             : x + size_t(max(0, frame - halo)) * h * w * c;
+    int stride = gridDim.x * gridDim.y * c;
+    v += (blockIdx.x * gridDim.y + frame) * c + ch;
+    if (y0 >= 0 && x0 >= 0 && y0 + 5 < h && x0 + 5 < w)
+        transform_plane<true>(plane + ch, v, y0, x0, h, w, c, stride);
+    else
+        transform_plane<false>(plane + ch, v, y0, x0, h, w, c, stride);
 }
 template <class T>
 __global__ void transform_output(const T* products, const half* bias, half* out, int first, int count,
@@ -105,14 +112,14 @@ __global__ void transform_output(const T* products, const half* bias, half* out,
 } // namespace
 void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
                    const half* tail, Tensor& y, int kt, int pad) {
-    if (x.c >= 128 && y.c >= 128 && x.h >= 48 && x.w >= 48) {
+    if (!weights.reference_vae_order && x.c >= 128 && y.c >= 128 && x.h >= 48 && x.w >= 48) {
         winograd6(g, weights, key, x, tail, y, kt, pad);
         return;
     }
     // At the causal head all temporal taps read the same first image.
     // Sum the three filters once, before the spatial transform.
     const int raw_kt = kt;
-    if (!tail && x.t == 1)
+    if (!weights.reference_vae_order && !tail && x.t == 1)
         kt = 1;
     Buffer head;
     auto& u = kt == raw_kt ? weights.cache[key + "@winograd"] : head;
@@ -133,8 +140,9 @@ void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, c
     const float one = 1, zero = 0;
     for (int start = 0; start < tiles; start += batch) {
         int n = std::min(batch, tiles - start);
-        transform_input<<<(n * tc + 127) / 128, 128>>>(x.data(), tail, v.as<half>(), start, n, nx, x.h,
-                                                       x.w, x.c, x.t, kt - 1, pad);
+        int threads = std::min(x.c, 128);
+        transform_input<<<dim3(n, x.t + kt - 1, x.c / threads), threads>>>(
+            x.data(), tail, v.as<half>(), start, nx, x.h, x.w, x.c, kt - 1, pad);
         for (int f = 0; f < y.t; ++f) {
             GPU(cublasGemmStridedBatchedEx(
                 g.blas, CUBLAS_OP_T, CUBLAS_OP_N, y.c, n, k, &one, u.storage.get(), CUDA_R_16F, k,
