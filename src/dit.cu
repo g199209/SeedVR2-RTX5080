@@ -29,51 +29,73 @@ __global__ void silu(Brain* x, int n) {
     }
 }
 using Reduce256 = cub::BlockReduce<float, 256>;
-__global__ void modulate(Brain* out, const Brain* src, const Brain* emb, const Brain* scale,
-                         const Brain* shift, int layer) {
-    auto base = size_t(blockIdx.x) * 3072;
+constexpr int hidden = 3072;
+__global__ void prepare_modulation(float2* affine, Brain* gates, const Brain* emb, const Brain* scale,
+                                   const Brain* shift, const Brain* gate, int layer) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < hidden) {
+        const auto* row = emb + 6 * i + 3 * layer;
+        Brain sc = __hsub(__hadd(row[1], scale[i]), Brain(1.f));
+        affine[i] = make_float2(1.f + float(sc), float(__hadd(row[0], shift[i])));
+        gates[i] = __hadd(row[2], gate[i]);
+    }
+}
+__global__ void modulate(Brain* out, const Brain* src, const float2* affine) {
+    size_t base = size_t(blockIdx.x) * hidden;
     float s = 0;
-    for (int i = threadIdx.x; i < 3072; i += 256) {
-        float x = float(src[base + i]);
-        s += x * x;
+    Brain input[hidden / 256];
+#pragma unroll
+    for (int j = 0; j < hidden / 256; ++j) {
+        input[j] = src[base + j * 256 + threadIdx.x];
+        float v = float(input[j]);
+        s += v * v;
     }
     __shared__ Reduce256::TempStorage tmp;
     __shared__ float inv;
     float acc = Reduce256(tmp).Sum(s);
     if (!threadIdx.x)
-        inv = rsqrtf(acc / 3072.f + 1e-5f);
+        inv = rsqrtf(acc / hidden + 1e-5f);
     __syncthreads();
-    for (int i = threadIdx.x; i < 3072; i += 256) {
-        auto row = &emb[6 * i + layer * 3];
-        Brain sc = __hsub(__hadd(row[1], scale[i]), Brain(1.f)), sh = __hadd(row[0], shift[i]);
-        out[base + i] = float(src[base + i]) * inv * (1.f + float(sc)) + float(sh);
+#pragma unroll
+    for (int j = 0; j < hidden / 256; ++j) {
+        int i = j * 256 + threadIdx.x;
+        auto p = affine[i];
+        out[base + i] = float(input[j]) * inv * p.x + p.y;
     }
 }
-__global__ void gated_add(Brain* x, const Brain* delta, const Brain* emb, const Brain* gate, int layer,
-                          int n) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) {
-        int ch = i % 3072;
-        x[i] = __hadd(x[i], __hmul(delta[i], __hadd(emb[ch * 6 + layer * 3 + 2], gate[ch])));
-    }
+__global__ void gated_add(__nv_bfloat162* x, const __nv_bfloat162* delta, const __nv_bfloat162* gate,
+                          size_t pairs) {
+    size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < pairs)
+        x[i] = __hfma2(delta[i], gate[i % (hidden / 2)], x[i]);
 }
 struct Branch {
     Compute& g;
     DeviceWeights& weights;
     const Tensor& emb;
     std::string key, side;
-    Tensor norm(const Tensor& x, int layer) {
+    Buffer coefficients(int layer) {
         auto name = key + ".ada." + side + (layer ? ".mlp" : ".attn");
+        auto& params = weights.cache[name + "@coefficients"];
+        if (!params.storage) {
+            params = Buffer(hidden * (sizeof(float2) + sizeof(Brain)));
+            prepare_modulation<<<grid(hidden), 256>>>(
+                params.as<float2>(), reinterpret_cast<Brain*>(params.as<float2>() + hidden), emb.bf(),
+                weights.get(name + "_scale").as<Brain>(), weights.get(name + "_shift").as<Brain>(),
+                weights.get(name + "_gate").as<Brain>(), layer);
+        }
+        return params;
+    }
+    Tensor norm(const Tensor& x, int layer) {
         Tensor out(x.t, x.h, x.w, x.c);
-        modulate<<<x.rows(), 256>>>(out.bf(), x.bf(), emb.bf(),
-                                    weights.get(name + "_scale").as<Brain>(),
-                                    weights.get(name + "_shift").as<Brain>(), layer);
+        modulate<<<x.rows(), 256>>>(out.bf(), x.bf(), coefficients(layer).as<float2>());
         return out;
     }
     void residual(Tensor& x, const Tensor& delta, int layer) {
-        auto name = key + ".ada." + side + (layer ? ".mlp_gate" : ".attn_gate");
-        gated_add<<<grid(x.size()), 256>>>(x.bf(), delta.bf(), emb.bf(), weights.get(name).as<Brain>(),
-                                           layer, x.size());
+        auto params = coefficients(layer);
+        auto* gate = reinterpret_cast<const __nv_bfloat162*>(params.as<float2>() + hidden);
+        gated_add<<<grid(x.size() / 2), 256>>>(x.buf.as<__nv_bfloat162>(),
+                                               delta.buf.as<__nv_bfloat162>(), gate, x.size() / 2);
     }
     Tensor qkv(const Tensor& x) {
         return projection(g, weights, norm(x, 0), key + ".attn.proj_qkv." + side);
