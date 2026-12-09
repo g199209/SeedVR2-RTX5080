@@ -107,10 +107,27 @@ template <class T> __global__ void add_values(T* dst, const T* src, size_t n, in
     if (i < n)
         dst[i] = __hadd(dst[i], src[period ? i % period : i]);
 }
+struct alignas(16) HalfVector {
+    half2 pair[4];
+};
+__global__ void add_vectors(HalfVector* dst, const HalfVector* src, size_t count) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        auto a = dst[i], b = src[i];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            a.pair[j] = __hadd2(a.pair[j], b.pair[j]);
+        dst[i] = a;
+    }
+}
 void add(Tensor& x, const Tensor& y) {
     if (x.size() != y.size())
         throw std::runtime_error("residual shape mismatch");
-    add_values<<<grid(x.size()), 256>>>(x.data(), y.data(), x.size(), 0);
+    if (x.size() % 8 == 0 && ((uintptr_t(x.data()) | uintptr_t(y.data())) % alignof(HalfVector) == 0))
+        add_vectors<<<grid(x.size() / 8), 256>>>(x.buf.as<HalfVector>(), y.buf.as<HalfVector>(),
+                                                 x.size() / 8);
+    else
+        add_values<<<grid(x.size()), 256>>>(x.data(), y.data(), x.size(), 0);
 }
 void bias_add(Tensor& x, const half* bias) {
     add_values<<<grid(x.size()), 256>>>(x.data(), bias, x.size(), x.c);
@@ -227,15 +244,24 @@ Tensor attention(Compute& g, const Tensor& q, const Tensor& k, const Tensor& v, 
 template <int G> struct alignas(G >= 8 ? 16 : 8) ChannelGroup {
     half value[G];
 };
-template <int G>
-__global__ void group_stats(const ChannelGroup<G>* x, float2* partial, int pixels, int tiles) {
+template <int G, bool Add>
+__global__ void group_stats(ChannelGroup<G>* x, const ChannelGroup<G>* residual, float2* partial,
+                            int pixels, int tiles) {
     int group = threadIdx.x % 32, warp = threadIdx.x / 32, frame = blockIdx.y;
     constexpr int block_pixels = 128;
     float sum = 0, squared = 0;
     for (int px = warp; px < block_pixels; px += 8) {
         int index = blockIdx.x * block_pixels + px;
         if (index < pixels) {
-            auto values = x[(size_t(frame) * pixels + index) * 32 + group];
+            size_t offset = (size_t(frame) * pixels + index) * 32 + group;
+            auto values = x[offset];
+            if constexpr (Add) {
+                auto skip = residual[offset];
+#pragma unroll
+                for (int c = 0; c < G; ++c)
+                    values.value[c] = __hadd(values.value[c], skip.value[c]);
+                x[offset] = values;
+            }
 #pragma unroll
             for (int c = 0; c < G; ++c) {
                 float v = float(values.value[c]);
@@ -290,31 +316,43 @@ __global__ void normalize(ChannelGroup<G>* y, const ChannelGroup<G>* x, const Ch
     }
     y[offset] = v;
 }
-Tensor group_norm(DeviceWeights& weights, const Tensor& x, const std::string& key, bool silu) {
+template <int G, bool Add> Buffer moments(const Tensor& x, const Tensor* residual) {
+    using Pack = ChannelGroup<G>;
     int pixels = x.h * x.w, tiles = (pixels + 127) / 128;
     Buffer partial(size_t(x.t) * 32 * tiles * sizeof(float2)), stats(x.t * 32 * sizeof(float2));
-    Tensor y(x.t, x.h, x.w, x.c);
-    auto run = [&]<int G>() {
-        using Pack = ChannelGroup<G>;
-        group_stats<G>
-            <<<dim3(tiles, x.t), 256>>>(x.buf.as<Pack>(), partial.as<float2>(), pixels, tiles);
-        finalize_stats<<<x.t * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles, pixels * G);
-        normalize<G><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
-            y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
-            weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu);
-    };
-    switch (x.c) {
+    group_stats<G, Add><<<dim3(tiles, x.t), 256>>>(x.buf.as<Pack>(),
+                                                   Add ? residual->buf.as<Pack>() : nullptr,
+                                                   partial.as<float2>(), pixels, tiles);
+    finalize_stats<<<x.t * 32, 256>>>(partial.as<float2>(), stats.as<float2>(), tiles, pixels * G);
+    return stats;
+}
+template <class F> auto with_group_width(int channels, F&& run) {
+    switch (channels) {
     case 128:
-        run.template operator()<4>();
-        break;
+        return run.template operator()<4>();
     case 256:
-        run.template operator()<8>();
-        break;
+        return run.template operator()<8>();
     case 512:
-        run.template operator()<16>();
-        break;
+        return run.template operator()<16>();
     default:
         throw std::runtime_error("unexpected VAE norm width");
     }
+}
+Buffer add_with_moments(Tensor& x, const Tensor& residual) {
+    if (residual.size() != x.size())
+        throw std::runtime_error("residual shape mismatch");
+    return with_group_width(x.c, [&]<int G>() { return moments<G, true>(x, &residual); });
+}
+Tensor group_norm(DeviceWeights& weights, const Tensor& x, const std::string& key, bool silu,
+                  const Buffer& previous) {
+    int pixels = x.h * x.w;
+    Tensor y(x.t, x.h, x.w, x.c);
+    with_group_width(x.c, [&]<int G>() {
+        using Pack = ChannelGroup<G>;
+        Buffer stats = previous.storage ? previous : moments<G, false>(x, nullptr);
+        normalize<G><<<dim3(grid(size_t(pixels) * 32), x.t), 256>>>(
+            y.buf.as<Pack>(), x.buf.as<Pack>(), weights.get(key + ".weight").as<Pack>(),
+            weights.get(key + ".bias").as<Pack>(), stats.as<float2>(), pixels, silu);
+    });
     return y;
 }

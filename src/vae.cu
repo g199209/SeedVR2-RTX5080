@@ -145,14 +145,25 @@ Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss) {
     bias_add(y, bias.as<half>());
     return y;
 }
-Tensor Vae::resnet(const Tensor& x, const std::string& key) {
-    auto a = conv(group_norm(weights, x, key + ".norm1", true), key + ".conv1");
+Tensor Vae::resnet(const Tensor& x, const std::string& key, const Buffer& before, Buffer* after) {
+    auto a = conv(group_norm(weights, x, key + ".norm1", true, before), key + ".conv1");
     auto b = group_norm(weights, a, key + ".norm2", true);
     a = {};
     auto y = conv(b, key + ".conv2");
     b = {};
-    add(y, weights.file.contains(key + ".conv_shortcut.weight") ? conv(x, key + ".conv_shortcut") : x);
+    auto skip =
+        weights.file.contains(key + ".conv_shortcut.weight") ? conv(x, key + ".conv_shortcut") : x;
+    if (after)
+        *after = add_with_moments(y, skip);
+    else
+        add(y, skip);
     return y;
+}
+Tensor Vae::resnets(Tensor x, const std::string& block, int count) {
+    Buffer stats;
+    for (int j = 0; j < count; ++j)
+        x = resnet(x, block + ".resnets." + std::to_string(j), stats, j + 1 < count ? &stats : nullptr);
+    return x;
 }
 Tensor Vae::mid(const Tensor& x, const std::string& key) {
     auto a = resnet(x, key + ".resnets.0");
@@ -189,8 +200,7 @@ Tensor Vae::encode(const Tensor& pixels, bool first) {
     auto a = conv(pixels, "encoder.conv_in");
     for (int i = 0; i < 4; ++i) {
         auto key = "encoder.down_blocks." + std::to_string(i);
-        for (int j = 0; j < 2; ++j)
-            a = resnet(a, key + ".resnets." + std::to_string(j));
+        a = resnets(std::move(a), key, 2);
         if (i < 3)
             a = conv(a, key + ".downsamplers.0.conv", i ? 2 : 1, 2);
     }
@@ -201,7 +211,7 @@ Tensor Vae::encode(const Tensor& pixels, bool first) {
     slice_channels<<<grid(out.size()), 256>>>(out.data(), a.data(), a.c, out.size(), 0.9152f);
     return out;
 }
-__global__ void shuffle_up(half* out, const half* in, int t, int h, int w, int c, int ratio,
+__global__ void shuffle_up(uint4* out, const uint4* in, int t, int h, int w, int c, int ratio,
                            bool first) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i >= size_t(t) * h * w * c)
@@ -215,11 +225,12 @@ __global__ void shuffle_up(half* out, const half* in, int t, int h, int w, int c
 Tensor Vae::expand(const Tensor& x, const std::string& key, int ratio, bool first) {
     Tensor wide = conv(x, key + ".upscale_conv");
     Tensor up(x.t * ratio - (first ? ratio - 1 : 0), 2 * x.h, 2 * x.w, x.c);
-    shuffle_up<<<grid(up.size()), 256>>>(up.data(), wide.data(), up.t, up.h, up.w, up.c, ratio, first);
+    shuffle_up<<<grid(up.size() / 8), 256>>>(up.buf.as<uint4>(), wide.buf.as<uint4>(), up.t, up.h, up.w,
+                                             up.c / 8, ratio, first);
     wide = {};
     return conv(up, key + ".conv");
 }
-__global__ void expand_phase(half* dst, const half* src, int h, int w, int c, int ratio, int phase) {
+__global__ void expand_phase(uint4* dst, const uint4* src, int h, int w, int c, int ratio, int phase) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i < h * w * c) {
         int row = i / (w * c), col = i / c % w;
@@ -230,8 +241,7 @@ __global__ void expand_phase(half* dst, const half* src, int h, int w, int c, in
 void Vae::decode_frame(Tensor x, int stage, bool first,
                        const std::function<void(const Tensor&)>& emit) {
     auto key = "decoder.up_blocks." + std::to_string(stage);
-    for (int j = 0; j < 3; ++j)
-        x = resnet(x, key + ".resnets." + std::to_string(j));
+    x = resnets(std::move(x), key, 3);
     if (stage == 3) {
         auto norm = group_norm(weights, x, "decoder.conv_norm_out", true);
         x = {};
@@ -244,8 +254,8 @@ void Vae::decode_frame(Tensor x, int stage, bool first,
     x = {};
     for (int phase = 0; phase < count; ++phase) {
         Tensor shuffled(1, h, w, c);
-        expand_phase<<<grid(shuffled.size()), 256>>>(shuffled.data(), wide.data(), h, w, c, ratio,
-                                                     phase);
+        expand_phase<<<grid(shuffled.size() / 8), 256>>>(shuffled.buf.as<uint4>(), wide.buf.as<uint4>(),
+                                                         h, w, c / 8, ratio, phase);
         auto frame = conv(shuffled, up + ".conv");
         shuffled = {};
         decode_frame(std::move(frame), stage + 1, first && phase == 0, emit);
@@ -273,8 +283,7 @@ Tensor Vae::decode(const Tensor& z, bool first) {
     }
     for (int i = 0; i < 4; ++i) {
         auto key = "decoder.up_blocks." + std::to_string(i);
-        for (int j = 0; j < 3; ++j)
-            a = resnet(a, key + ".resnets." + std::to_string(j));
+        a = resnets(std::move(a), key, 3);
         if (i < 3)
             a = expand(a, key + ".upsamplers.0", i < 2 ? 2 : 1, first);
     }
