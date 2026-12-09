@@ -28,7 +28,7 @@ FetchContent_MakeAvailable(cutlass_headers)
 
 add_library(seedvr_core STATIC
     src/weights.cpp src/gpu.cu
-    src/vae.cu src/conv.cu src/winograd.cu src/winograd6.cu
+    src/vae.cu src/conv.cu src/expand.cu src/winograd.cu src/winograd6.cu
     src/quant.cu src/int8_gemm.cu src/dit.cu src/sdpa.cu src/flash.cu
     src/video.cpp src/image.cu src/pipeline.cu)
 target_include_directories(seedvr_core PUBLIC src PRIVATE ${JSON_INCLUDE})
