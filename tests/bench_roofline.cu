@@ -55,18 +55,21 @@ void bandwidth() {
         },
         2. * bytes, "GB/s", 1e9);
 }
-void vae_gemm(Compute& g, int ci, int co) {
-    // The same LD, striding, output dtype, four temporal offsets and batch count as F(6,3).
-    constexpr int n = 256, planes = 64, frames = 4, taps = 3;
+void vae_gemm(Compute& g, int ci, int co, bool reference) {
+    // Use the release LD, temporal offsets and coefficient count for each transform.
+    const int n = reference ? 512 : 256, planes = reference ? 36 : 64;
+    constexpr int frames = 4, taps = 3;
     int k = ci * taps, ld = (frames + taps - 1) * ci;
-    bool fp32 = ci > 256;
+    // All three reference shapes use high-resolution feature maps.
+    bool fp32 = !reference && ci > 256;
     Buffer u(size_t(planes) * co * k * sizeof(half)), v(size_t(planes) * n * ld * sizeof(half));
     Buffer product(size_t(planes) * n * co * (fp32 ? sizeof(float) : sizeof(half)));
     fill<<<grid(size_t(planes) * co * k), 256>>>(u.as<half>(), size_t(planes) * co * k);
     fill<<<grid(size_t(planes) * n * ld), 256>>>(v.as<half>(), size_t(planes) * n * ld);
     const float one = 1.f, zero = 0.f;
     measure(
-        "VAE FP16 FP32-acc " + std::to_string(ci) + "x" + std::to_string(co),
+        std::string(reference ? "VAE F4" : "VAE F6") + " FP16 FP32-acc " + std::to_string(ci) + "x" +
+            std::to_string(co),
         [&] {
             for (int f = 0; f < frames; ++f)
                 GPU(cublasGemmStridedBatchedEx(
@@ -102,8 +105,9 @@ void projections(Compute& g, bool fp4) {
 int main() try {
     Compute gpu;
     bandwidth();
-    for (int width : {128, 256, 512})
-        vae_gemm(gpu, width, width);
+    for (bool reference : {true, false})
+        for (int width : {128, 256, 512})
+            vae_gemm(gpu, width, width, reference);
     projections(gpu, false);
     projections(gpu, true);
 } catch (const std::exception& e) {
