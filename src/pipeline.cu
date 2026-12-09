@@ -29,11 +29,6 @@ class Timer {
         std::cerr << "total " << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
     }
 };
-struct HostFrame {
-    std::unique_ptr<uint8_t[]> rgb;
-    Timing timing;
-};
-using Frames = std::vector<HostFrame>;
 // Reuse two pinned DMA slots for tile transfers.
 class TransferRing {
     struct Slot {
@@ -101,7 +96,7 @@ __global__ void pixels_to_half(half* out, const uint8_t* src, int n) {
     if (i < n)
         out[i] = float(src[i]) * (2.f / 255) - 1.f;
 }
-Tensor tile_pixels(const Frames& ref, TransferRing& transfers, int start, int count, int frames,
+Tensor tile_pixels(const uint8_t* ref, TransferRing& transfers, int start, int count, int frames,
                    Tile a) {
     Tensor x(count, a.h, a.w, 3);
     Buffer bytes(x.size());
@@ -112,8 +107,8 @@ Tensor tile_pixels(const Frames& ref, TransferRing& transfers, int start, int co
         transfers.upload(bytes.as<uint8_t>() + size_t(first) * per, size_t(length) * per,
                          [&](uint8_t* dst) {
                              for (int i = 0; i < length; ++i) {
-                                 auto* src = ref.at(std::min(start + first + i, frames - 1)).rgb.get() +
-                                             (a.y * W + a.x) * 3;
+                                 size_t frame = std::min(start + first + i, frames - 1);
+                                 auto* src = ref + frame * frame_bytes + (a.y * W + a.x) * 3;
                                  for (int y = 0; y < a.h; ++y) {
                                      std::memcpy(dst, src + size_t(y) * W * 3, pitch);
                                      dst += pitch;
@@ -205,7 +200,8 @@ class Stream {
     Compute gpu;
     std::vector<Tile> tiles;
     size_t tile_elements = 0;
-    Frames refs;
+    std::unique_ptr<uint8_t[]> resized;
+    std::vector<Timing> timing;
     std::optional<DeviceBudget> device;
     size_t workspace_per_frame = 0;
     int capacity = 0;
@@ -224,7 +220,8 @@ class Stream {
             int batch = vae.latent_batch_limit(a.h, a.w);
             for (int f = 0; f < latents;) {
                 int length = f ? std::min(batch, latents - f) : 1;
-                auto x = tile_pixels(refs, transfers, f ? 4 * f - 3 : 0, f ? 4 * length : 1, frames, a);
+                auto x = tile_pixels(resized.get(), transfers, f ? 4 * f - 3 : 0, f ? 4 * length : 1,
+                                     frames, a);
                 auto z = vae.encode(x, f == 0);
                 blend<<<grid(z.size()), 256>>>(acc.as<float>() + size_t(f) * LH * LW * 16,
                                                den.as<float>(), z.data(), length, small, LH, LW, 16, 8,
@@ -298,7 +295,7 @@ class Stream {
                                 elements * sizeof(half));
                     dst += elements * sizeof(half);
                 }
-                std::memcpy(dst, refs[f].rgb.get(), frame_bytes);
+                std::memcpy(dst, resized.get() + size_t(f) * frame_bytes, frame_bytes);
             });
             auto* data = stage.as<half>();
             for (auto a : tiles) {
@@ -311,8 +308,8 @@ class Stream {
                                                      H * W, 3, frame_bytes);
             auto rgb = lab_transfer(gpu, decoded, ref);
             auto surface = output.frame();
-            surface->pts = refs[f].timing.pts;
-            surface->duration = refs[f].timing.duration;
+            surface->pts = timing[f].pts;
+            surface->duration = timing[f].duration;
             pack_nv12(rgb, *surface, {.2126f, .0722f, false});
             output.write(surface.get());
         }
@@ -325,13 +322,15 @@ class Stream {
                                             vae_weights.mapped_bytes() + dit_weights.mapped_bytes(),
                                             workspace_per_frame, options.chunk, options.segment_frames);
         device.emplace(usage);
-        refs.reserve(capacity);
+        // One demand-paged allocation avoids retaining individual 12 MiB frames in malloc arenas.
+        resized = std::make_unique_for_overwrite<uint8_t[]>(size_t(capacity) * frame_bytes);
+        timing.reserve(capacity);
         std::cerr << "segment capacity=" << capacity
                   << " frame_workspace_MiB=" << workspace_per_frame * capacity / budget::MiB
                   << " gpu_pool_available_MiB=" << device->available() / budget::MiB << '\n';
     }
     void process(VideoOutput& output) {
-        const int frames = static_cast<int>(refs.size()), latents = 1 + (frames + 2) / 4;
+        const int frames = static_cast<int>(timing.size()), latents = 1 + (frames + 2) / 4;
         timer.stage("NVDEC + Lanczos");
         // Both frame buffers count towards the same host budget. Allocate the
         // decoded storage once and reuse it if a smaller GPU schedule is required.
@@ -371,7 +370,8 @@ class Stream {
         device->verify();
         written_frames += frames;
         std::cerr << "segment frames=" << frames << " total written=" << written_frames << '\n';
-        refs.clear();
+        timing.clear();
+        resized.reset();
         device.reset();
     }
 
@@ -400,25 +400,23 @@ class Stream {
                   << " precision=" << (options.nvfp4 ? "nvfp4" : "int8") << '\n';
         input.read(
             [&](const AVFrame& frame) {
-                if (refs.empty())
+                if (timing.empty())
                     start_segment();
-                if (refs.size() % 16 == 0)
+                if (timing.size() % 16 == 0)
                     device->verify();
                 {
                     auto rgb = resize_frame(frame, matrix,
                                             options.reference_mode ? ChromaFilter::bicubic
                                                                    : ChromaFilter::bilinear);
-                    HostFrame host{std::make_unique_for_overwrite<uint8_t[]>(frame_bytes),
-                                   {frame.best_effort_timestamp, frame.duration}};
-                    GPU(cudaMemcpy(host.rgb.get(), rgb.storage.get(), frame_bytes,
-                                   cudaMemcpyDeviceToHost));
-                    refs.push_back(std::move(host));
+                    GPU(cudaMemcpy(resized.get() + timing.size() * frame_bytes, rgb.storage.get(),
+                                   frame_bytes, cudaMemcpyDeviceToHost));
+                    timing.push_back({frame.best_effort_timestamp, frame.duration});
                 }
-                if (refs.size() == size_t(capacity))
+                if (timing.size() == size_t(capacity))
                     process(output);
             },
             [&](AVPacket& pkt) { output.write_audio(pkt); });
-        if (!refs.empty())
+        if (!timing.empty())
             process(output);
         output.finish();
         budget::check_host();

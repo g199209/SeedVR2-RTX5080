@@ -17,8 +17,8 @@ inline int segment_capacity(uint64_t rss, uint64_t weight_bytes, uint64_t bytes_
     int limit = static_cast<int>(available / bytes_per_frame);
     if (limit < 1)
         throw std::runtime_error("a frame exceeds the host memory budget");
-    if (requested)
-        return std::min(requested, limit);
+    if (requested && requested <= limit)
+        return requested;
     if (limit < chunk)
         return 1 + (limit - 1) / 4 * 4;
     int latent_window = (chunk - 1) / 4 + 1;

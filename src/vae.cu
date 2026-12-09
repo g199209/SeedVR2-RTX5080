@@ -364,7 +364,7 @@ Tensor Vae::decode(const Tensor& z, bool first) {
         if (i == 2 && !first && !weights.reference_vae_order && a.t > highres_frames &&
             a.rows() > size_t(highres_frames) * 768 * 768 / 4) {
             // Keep low-resolution layers together across latent frames, then
-            // emit the high-resolution tail in four-frame slices.
+            // emit the high-resolution tail in slices that fit the device allowance.
             Tensor result(a.t, a.h * 2, a.w * 2, 3);
             const size_t out_plane = size_t(result.h) * result.w * 3;
             for (int start = 0; start < a.t; start += highres_frames) {

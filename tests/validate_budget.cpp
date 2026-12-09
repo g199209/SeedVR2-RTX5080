@@ -1,5 +1,4 @@
 #include "budget.hpp"
-#include <array>
 #include <iostream>
 
 namespace {
@@ -24,6 +23,7 @@ int main() try {
     require(normal == 41140224);
     require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 0) == 205);
     require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 7) == 7);
+    require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 999) == 205);
     for (int tile : {128, 256, 640, 768, 1536})
         for (int chunk = 1; chunk <= 129; chunk += 4) {
             const auto bytes = storage_per_frame(tile);
