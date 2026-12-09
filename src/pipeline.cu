@@ -254,11 +254,12 @@ class Stream {
         }
         return merged;
     }
-    void decode(const Tensor& merged, int frames, half* decoded, bool compact) {
+    void decode(const Tensor& merged, int frames, half* decoded, bool compact, size_t& next_tile) {
         Vae vae(gpu, vae_weights, options.reference_mode, compact ? 0 : device->available());
         TransferRing transfers(size_t(options.tile) * options.tile * 3 * 4 * sizeof(half));
-        for (auto a : tiles) {
+        for (; next_tile < tiles.size(); ++next_tile) {
             device->verify();
+            const auto a = tiles[next_tile];
             int batch = vae.latent_batch_limit(a.h, a.w);
             for (int f = 0; f < merged.t;) {
                 int length = f ? std::min(batch, merged.t - f) : 1;
@@ -272,8 +273,9 @@ class Stream {
                 }
                 f += length;
             }
+            // Commit both DMA slots before advancing the restart point.
+            transfers.finish();
         }
-        transfers.finish();
     }
     void write(VideoOutput& output, const half* tiles_out, int frames) {
         size_t features_bytes = tile_elements * sizeof(half);
@@ -361,7 +363,9 @@ class Stream {
         timer.stage("DiT + merge");
         device->verify();
         dit_weights.release_pages();
-        run("VAE decode", [&](bool compact) { decode(merged, frames, decoded.get(), compact); });
+        size_t next_tile = 0;
+        run("VAE decode",
+            [&](bool compact) { decode(merged, frames, decoded.get(), compact, next_tile); });
         merged = {};
         timer.stage("VAE decode");
         device->verify();

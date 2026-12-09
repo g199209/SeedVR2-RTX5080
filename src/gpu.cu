@@ -25,7 +25,19 @@ void check(cublasStatus_t s, const char* f) {
 }
 Buffer::Buffer(size_t bytes) {
     void* p{};
-    GPU(cudaMallocAsync(&p, bytes, 0));
+    auto status = cudaMallocAsync(&p, bytes, 0);
+    if (status == cudaErrorMemoryAllocation) {
+        // Return completed frees and unused pool pages before reducing the compute batch.
+        cudaGetLastError();
+        GPU(cudaStreamSynchronize(0));
+        int device;
+        cudaMemPool_t pool;
+        GPU(cudaGetDevice(&device));
+        GPU(cudaDeviceGetMemPool(&pool, device));
+        GPU(cudaMemPoolTrimTo(pool, 0));
+        status = cudaMallocAsync(&p, bytes, 0);
+    }
+    check(status, "cudaMallocAsync");
     storage = {p, [](void* ptr) { cudaFreeAsync(ptr, 0); }};
 }
 Tensor::Tensor(int frames, int height, int width, int channels)
