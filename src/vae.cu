@@ -75,7 +75,12 @@ Tensor Vae::conv(const Tensor& x, const std::string& key, int st, int ss) {
         Tensor y(x.t, x.h, x.w, out);
         auto old = prev ? tails.at(key) : Tensor{};
         winograd_conv(gpu, weights, key, x, prev ? old.data() : nullptr, y, kt, pad);
-        if (halo) {
+        if (prev && x.t >= halo && halo) {
+            // The convolution has consumed the old halo on this stream.
+            const auto plane = size_t(x.h) * x.w * x.c;
+            GPU(cudaMemcpyAsync(old.data(), x.data() + size_t(x.t - halo) * plane,
+                                halo * plane * sizeof(half), cudaMemcpyDeviceToDevice));
+        } else if (halo) {
             const auto frame_size = size_t(x.h) * x.w * x.c;
             Tensor next(halo, x.h, x.w, x.c);
             for (int i = 0; i < halo; ++i) {

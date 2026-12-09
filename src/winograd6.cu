@@ -1,0 +1,174 @@
+#include "winograd.cuh"
+#include <algorithm>
+namespace {
+// Cook-Toom evaluation points 0, +/-1, +/-2, +/-1/2, infinity.
+// Balance the weight transform with powers of two to avoid FP16 subnormals.
+__device__ __forceinline__ void input_transform_1d(const float* x, float* v) {
+    v[0] = x[0] - x[6] + 5.25f * (x[4] - x[2]);
+    v[7] = x[7] - x[1] + 5.25f * (x[3] - x[5]);
+    float e = x[2] + x[6] - 4.25f * x[4], o = x[1] + x[5] - 4.25f * x[3];
+    v[1] = e + o;
+    v[2] = e - o;
+    e = x[6] + .25f * x[2] - 1.25f * x[4];
+    o = .5f * x[1] - 2.5f * x[3] + 2.f * x[5];
+    v[3] = e + o;
+    v[4] = e - o;
+    e = x[6] + 4.f * x[2] - 5.f * x[4];
+    o = 2.f * x[1] - 2.5f * x[3] + .5f * x[5];
+    v[5] = e + o;
+    v[6] = e - o;
+}
+__device__ __forceinline__ void weight_transform_1d(const float* x, float* v) {
+    v[0] = x[0];
+    v[7] = x[2];
+    float e = x[0] + x[2];
+    v[1] = (-2.f / 9) * (e + x[1]);
+    v[2] = (-2.f / 9) * (e - x[1]);
+    e = x[0] + 4 * x[2];
+    v[3] = (16.f / 90) * (e + 2 * x[1]);
+    v[4] = (16.f / 90) * (e - 2 * x[1]);
+    e = x[0] + .25f * x[2];
+    v[5] = (32.f / 45) * (e + .5f * x[1]);
+    v[6] = (32.f / 45) * (e - .5f * x[1]);
+}
+__device__ __forceinline__ void output_transform_1d(const float* x, float* v) {
+    float a = x[1] + x[2], b = x[1] - x[2], c = x[3] + x[4], d = x[3] - x[4], e = x[5] + x[6],
+          f = x[5] - x[6];
+    v[0] = x[0] + a + c / 16 + e;
+    v[1] = b + d / 8 + f / 2;
+    v[2] = a + c / 4 + e / 4;
+    v[3] = b + d / 2 + f / 8;
+    v[4] = a + c + e / 16;
+    v[5] = x[7] + b + d * 2 + f / 32;
+}
+__global__ void weights6(const half* raw, half* dst, int ci, int co, int kt, int original) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= ci * co * kt)
+        return;
+    int ch = i % ci, dep = i / ci % kt, o = i / (ci * kt);
+    float tmp[8][3];
+    for (int r = 0; r < 3; ++r) {
+        float g[3], v[8];
+        for (int j = 0; j < 3; ++j) {
+            g[j] = 0;
+            for (int t = dep; t < dep + original / kt; ++t)
+                g[j] += float(raw[((o * ci + ch) * original + t) * 9 + r * 3 + j]);
+        }
+        weight_transform_1d(g, v);
+        for (int j = 0; j < 8; ++j)
+            tmp[j][r] = v[j];
+    }
+    for (int j = 0; j < 8; ++j) {
+        float v[8];
+        weight_transform_1d(tmp[j], v);
+        for (int r = 0; r < 8; ++r)
+            dst[size_t(r * 8 + j) * ci * co * kt + i] = v[r];
+    }
+}
+template <bool Inside>
+__device__ __forceinline__ void load6(const half* src, half* dst, int stride, int y0, int x0, int h,
+                                      int w, int ci) {
+    float tmp[8][8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float a[8], b[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int y = y0 + r, x = x0 + j;
+            a[j] = (Inside || (unsigned(y) < unsigned(h) && unsigned(x) < unsigned(w)))
+                       ? float(src[(y * w + x) * ci])
+                       : 0.f;
+        }
+        input_transform_1d(a, b);
+        for (int j = 0; j < 8; ++j)
+            tmp[j][r] = b[j];
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float b[8];
+        input_transform_1d(tmp[j], b);
+        for (int r = 0; r < 8; ++r)
+            dst[(r * 8 + j) * stride] = b[r];
+    }
+}
+__global__ void input6(const half* x, const half* tail, half* v, int first, int nx, int h, int w,
+                       int ci, int halo, int pad) {
+    int ch = blockIdx.z * blockDim.x + threadIdx.x, f = blockIdx.y, tile = first + blockIdx.x;
+    auto* plane =
+        f < halo && tail ? tail + size_t(f) * h * w * ci : x + size_t(max(0, f - halo)) * h * w * ci;
+    int x0 = tile % nx * 6 - pad, y0 = tile / nx * 6 - pad;
+    size_t stride = size_t(gridDim.x) * gridDim.y * ci;
+    half* out = v + (blockIdx.x * gridDim.y + f) * ci + ch;
+    if (y0 >= 0 && x0 >= 0 && y0 + 7 < h && x0 + 7 < w)
+        load6<true>(plane + ch, out, stride, y0, x0, h, w, ci);
+    else
+        load6<false>(plane + ch, out, stride, y0, x0, h, w, ci);
+}
+template <class T>
+__global__ void output6(const T* product, const half* bias, half* y, int first, int nx, int h, int w,
+                        int co) {
+    int ch = blockIdx.y * blockDim.x + threadIdx.x, tile = first + blockIdx.x;
+    int stride = gridDim.x * co, y0 = tile / nx * 6, x0 = tile % nx * 6;
+    float tmp[6][8];
+    const T* src = product + blockIdx.x * co + ch;
+    for (int r = 0; r < 8; ++r) {
+        float a[8], b[6];
+        for (int j = 0; j < 8; ++j)
+            a[j] = src[(r * 8 + j) * stride];
+        output_transform_1d(a, b);
+        for (int j = 0; j < 6; ++j)
+            tmp[j][r] = b[j];
+    }
+    for (int j = 0; j < 6; ++j) {
+        float a[6];
+        output_transform_1d(tmp[j], a);
+        for (int r = 0; r < 6; ++r)
+            if (x0 + j < w && y0 + r < h)
+                y[((size_t(y0 + r) * w + x0 + j) * co) + ch] = a[r] + float(bias[ch]);
+    }
+}
+} // namespace
+void winograd6(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
+               const half* tail, Tensor& y, int orig, int pad) {
+    int kt = (!tail && x.t == 1) ? 1 : orig, k = kt * x.c, tc = (x.t + kt - 1) * x.c;
+    // Only the continuing filter is reused throughout a tile. Keep the folded
+    // first-frame filter local and evict the layout used by a previous tile size.
+    Buffer head;
+    auto& u = kt == orig ? weights.cache[key + "@F6"] : head;
+    if (!u.storage) {
+        weights.cache.erase(key + "@winograd");
+        auto weight = weights.get(key + ".weight");
+        u = Buffer(size_t(64) * y.c * k * 2);
+        weights6<<<grid(size_t(y.c) * k), 256>>>(weight.as<half>(), u.as<half>(), x.c, y.c, kt, orig);
+        weights.cache.erase(key + ".weight");
+    }
+    auto bias = weights.get(key + ".bias");
+    int nx = (x.w + 5) / 6, tiles = nx * ((x.h + 5) / 6), batch = std::min(256, tiles);
+    // Keep the inverse-transform input in FP32 on deep channel reductions.
+    bool precise = x.c > 256;
+    Buffer v(size_t(64) * batch * tc * 2),
+        product(size_t(64) * batch * y.c * (precise ? sizeof(float) : sizeof(half)));
+    float one = 1, zero = 0;
+    for (int first = 0; first < tiles; first += batch) {
+        int n = std::min(batch, tiles - first);
+        int in_threads = std::min(x.c, 128), out_threads = std::min(y.c, 128);
+        input6<<<dim3(n, x.t + kt - 1, x.c / in_threads), in_threads>>>(
+            x.data(), tail, v.as<half>(), first, nx, x.h, x.w, x.c, kt - 1, pad);
+        for (int f = 0; f < y.t; ++f) {
+            GPU(cublasGemmStridedBatchedEx(
+                g.blas, CUBLAS_OP_T, CUBLAS_OP_N, y.c, n, k, &one, u.storage.get(), CUDA_R_16F, k,
+                size_t(y.c) * k, v.as<half>() + f * x.c, CUDA_R_16F, tc, size_t(n) * tc, &zero,
+                product.storage.get(), precise ? CUDA_R_32F : CUDA_R_16F, y.c, size_t(n) * y.c, 64,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            auto emit = [&](auto* products) {
+                output6<<<dim3(n, y.c / out_threads), out_threads>>>(
+                    products, bias.as<half>(), y.data() + size_t(f) * y.w * y.h * y.c, first, nx, y.h,
+                    y.w, y.c);
+            };
+            if (precise)
+                emit(product.as<float>());
+            else
+                emit(product.as<half>());
+        }
+    }
+}

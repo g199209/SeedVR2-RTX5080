@@ -24,7 +24,7 @@ __device__ void output_1d(const float* p, float* o) {
     o[2] = a + 4 * c;
     o[3] = b + 8 * d + p[5];
 }
-__global__ void transform_weight(const half* raw, half* u, int cin, int cout, int kt) {
+__global__ void transform_weight(const half* raw, half* u, int cin, int cout, int kt, int raw_kt) {
     int idx = blockIdx.x * 256 + threadIdx.x, total = cin * cout * kt;
     if (idx >= total)
         return;
@@ -32,8 +32,11 @@ __global__ void transform_weight(const half* raw, half* u, int cin, int cout, in
     float tmp[6][3];
     for (int row = 0; row < 3; ++row) {
         float g[3], v[6];
-        for (int col = 0; col < 3; ++col)
-            g[col] = float(raw[(((out * cin + in) * kt + depth) * 3 + row) * 3 + col]);
+        for (int col = 0; col < 3; ++col) {
+            g[col] = 0;
+            for (int tap = depth; tap < depth + raw_kt / kt; ++tap)
+                g[col] += float(raw[(((out * cin + in) * raw_kt + tap) * 3 + row) * 3 + col]);
+        }
         weight_1d(g, v);
         for (int col = 0; col < 6; ++col)
             tmp[col][row] = v[col];
@@ -102,13 +105,23 @@ __global__ void transform_output(const T* products, const half* bias, half* out,
 } // namespace
 void winograd_conv(Compute& g, DeviceWeights& weights, const std::string& key, const Tensor& x,
                    const half* tail, Tensor& y, int kt, int pad) {
-    auto tag = key + "@winograd";
-    auto& u = weights.cache[tag];
+    if (x.c >= 128 && y.c >= 128 && x.h >= 48 && x.w >= 48) {
+        winograd6(g, weights, key, x, tail, y, kt, pad);
+        return;
+    }
+    // At the causal head all temporal taps read the same first image.
+    // Sum the three filters once, before the spatial transform.
+    const int raw_kt = kt;
+    if (!tail && x.t == 1)
+        kt = 1;
+    Buffer head;
+    auto& u = kt == raw_kt ? weights.cache[key + "@winograd"] : head;
     int k = kt * x.c;
     if (!u.storage) {
+        weights.cache.erase(key + "@F6");
         u = Buffer(size_t(36) * k * y.c * 2);
         auto raw = weights.get(key + ".weight");
-        transform_weight<<<grid(k * y.c), 256>>>(raw.as<half>(), u.as<half>(), x.c, y.c, kt);
+        transform_weight<<<grid(k * y.c), 256>>>(raw.as<half>(), u.as<half>(), x.c, y.c, kt, raw_kt);
         weights.cache.erase(key + ".weight");
     }
     auto bias = weights.get(key + ".bias");
