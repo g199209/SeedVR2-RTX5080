@@ -1,6 +1,7 @@
 """Check container timing/audio, per-frame SSIM and temporal luma residual against a reference."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -17,26 +18,29 @@ def probe(path, entries, select=None):
     )
 
 
-def audio_hash(path):
-    return subprocess.check_output(
+def audio_packet_digest(path):
+    # Hash packet boundaries, timing and payload in order even for a multi-hour AAC track.
+    with subprocess.Popen(
         [
-            "ffmpeg",
+            "ffprobe",
             "-v",
             "error",
-            "-i",
-            path,
-            "-map",
-            "0:a:0",
-            "-c",
-            "copy",
-            "-f",
-            "hash",
-            "-hash",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "packet=pts_time,dts_time,duration_time,data_hash",
+            "-show_data_hash",
             "sha256",
-            "-",
+            "-of",
+            "compact",
+            path,
         ],
-        text=True,
-    ).strip()
+        stdout=subprocess.PIPE,
+    ) as proc:
+        digest = hashlib.file_digest(proc.stdout, "sha256").digest()
+        if proc.wait():
+            raise RuntimeError("ffprobe failed while reading AAC packets")
+    return digest
 
 
 def pixel_hash(path):
@@ -161,8 +165,14 @@ def quality(reference, output):
 
 def main():
     p = argparse.ArgumentParser()
-    for name in ("source", "reference", "output"):
-        p.add_argument(name, type=Path)
+    p.add_argument("source", type=Path)
+    p.add_argument(
+        "reference",
+        type=Path,
+        nargs="?",
+        help="Quality reference for pixel comparisons",
+    )
+    p.add_argument("output", type=Path)
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument(
         "--floor-against",
@@ -180,6 +190,10 @@ def main():
         help="Require identical decoded Y, U and V bytes to the control video",
     )
     args = p.parse_args()
+    if args.reference is None and (
+        args.compare_against or args.floor_against or args.exact_pixels_against
+    ):
+        p.error("pixel comparisons require a reference video")
 
     def timestamps(path):
         return [
@@ -206,11 +220,14 @@ def main():
     if audio_streams[0] != audio_streams[1]:
         raise ValueError("audio stream layout differs")
     if audio_streams[0]:
-        if audio_hash(args.source) != audio_hash(args.output):
-            raise ValueError("AAC payload differs")
-        entries = "packet=pts_time,dts_time,duration_time"
-        if probe(args.source, entries, "a:0") != probe(args.output, entries, "a:0"):
-            raise ValueError("AAC packet timestamps differ")
+        if audio_packet_digest(args.source) != audio_packet_digest(args.output):
+            raise ValueError("AAC packet payload or timestamps differ")
+    source_video = probe(args.source, "stream=start_time,duration", "v:0")
+    if source_video != probe(args.output, "stream=start_time,duration", "v:0"):
+        raise ValueError("source/output video presentation interval differs")
+    if args.reference is None:
+        print(json.dumps(dict(frames=len(pts), pts_match=True, streams=out), indent=2))
+        return 0
     scores, frames = quality(args.reference, args.output)
     scores.update(pts_match=True, streams=out)
     passed = True
