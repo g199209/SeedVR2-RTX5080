@@ -21,9 +21,9 @@ void require(bool ok) {
 int main() try {
     auto normal = storage_per_frame(768);
     require(normal == 41140224);
-    require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 0) == 205);
+    require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 0) == 208);
     require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 7) == 7);
-    require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 999) == 205);
+    require(budget::segment_capacity(budget::GiB, 5 * budget::GiB, normal, 13, 999) == 208);
     for (int tile : {128, 256, 640, 768, 1536})
         for (int chunk = 1; chunk <= 129; chunk += 4) {
             const auto bytes = storage_per_frame(tile);
@@ -31,11 +31,10 @@ int main() try {
             int n = budget::segment_capacity(base, weights, bytes, chunk, 0);
             require(size_t(n) * bytes <= budget::frames);
             require(base + weights + budget::host_margin + size_t(n) * bytes <= budget::host);
-            require(n > 0 && (n - 1) % 4 == 0);
-            if (n >= chunk) {
-                int latent = (chunk - 1) / 4 + 1;
-                require((n - chunk) % (4 * (latent - std::min(2, latent - 1))) == 0);
-            }
+            require(n > 0 && (n < 4 || n % 4 == 0));
+            int latent = (chunk - 1) / 4 + 1, step = 4 * (latent - std::min(2, latent - 1));
+            if (n >= step)
+                require(n % step == 0);
             for (int64_t total : {864000LL, 2160000LL}) {
                 int64_t written = 0;
                 while (written < total) {

@@ -19,11 +19,12 @@ inline int segment_capacity(uint64_t rss, uint64_t weight_bytes, uint64_t bytes_
         throw std::runtime_error("a frame exceeds the host memory budget");
     if (requested && requested <= limit)
         return requested;
-    if (limit < chunk)
-        return 1 + (limit - 1) / 4 * 4;
     int latent_window = (chunk - 1) / 4 + 1;
     int step = 4 * (latent_window - std::min(2, latent_window - 1));
-    return chunk + (limit - chunk) / step * step;
+    // Keep subsequent segments on the same VAE and DiT temporal grids as the input.
+    // The segment tail can use the existing last-frame padding and output crop.
+    int alignment = limit >= step ? step : 4;
+    return limit >= alignment ? limit / alignment * alignment : limit;
 }
 uint64_t resident_bytes();
 void check_host();
