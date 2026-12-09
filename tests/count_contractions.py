@@ -8,11 +8,17 @@ def ceil_div(n, divisor):
     return (n + divisor - 1) // divisor
 
 
-def tile_ops(h, w, first):
+def tile_ops(h, w, first, precision):
     def conv(t, height, width, channels, output):
-        m = 6 if min(channels, output) >= 128 and min(height, width) >= 48 else 4
+        m = (
+            6
+            if precision == "int8"
+            and min(channels, output) >= 128
+            and min(height, width) >= 48
+            else 4
+        )
         spatial_tiles = ceil_div(height, m) * ceil_div(width, m)
-        taps = 1 if first and t == 1 else 3
+        taps = 1 if precision == "int8" and first and t == 1 else 3
         return 2 * (m + 2) ** 2 * spatial_tiles * channels * output * taps * t
 
     t = 1 if first else 4
@@ -43,7 +49,7 @@ def tile_ops(h, w, first):
     return enc, dec
 
 
-def count(frames, tile, chunk):
+def count(frames, tile, chunk, precision="nvfp4"):
     latents = 1 + ceil_div(frames - 1, 4)
     stride = tile - 64
 
@@ -58,7 +64,7 @@ def count(frames, tile, chunk):
     for h in widths(1536):
         for w in widths(2688):
             for first, reps in ((True, 1), (False, latents - 1)):
-                a, b = tile_ops(h, w, first)
+                a, b = tile_ops(h, w, first, precision)
                 enc += a * reps
                 dec += b * reps
     latent_window = 1 + (chunk - 1) // 4
@@ -87,6 +93,7 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=141)
     parser.add_argument("--tile", type=int, default=768)
     parser.add_argument("--chunk", type=int, default=13)
+    parser.add_argument("--precision", choices=("nvfp4", "int8"), default="nvfp4")
     args = parser.parse_args()
     if (
         args.frames < 1
@@ -96,4 +103,6 @@ if __name__ == "__main__":
         parser.error(
             "expected positive frame count and supported CLI tile and chunk sizes"
         )
-    print(json.dumps(count(args.frames, args.tile, args.chunk), indent=2))
+    print(
+        json.dumps(count(args.frames, args.tile, args.chunk, args.precision), indent=2)
+    )

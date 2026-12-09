@@ -77,18 +77,18 @@ void vae_gemm(Compute& g, int ci, int co) {
         },
         2. * planes * frames * n * co * k, "TFLOP/s", 1e12);
 }
-void projections(Compute& g) {
-    Weights file(std::filesystem::path(model_root) / int8_name);
+void projections(Compute& g, bool fp4) {
+    Weights file(std::filesystem::path(model_root) / (fp4 ? fp4_name : int8_name));
     DeviceWeights weights(file, true);
     for (auto name :
          {"attn.proj_qkv.vid", "attn.proj_out.vid", "mlp.vid.proj_in", "mlp.vid.proj_out"}) {
         auto key = std::string("blocks.0.") + name;
         const auto& shape = file[key + ".weight"].shape;
-        int m = 8192, n = shape[0], k = shape[1];
+        int m = 8192, n = shape[0], k = shape[1] * (fp4 ? 2 : 1);
         Tensor x(1, 1, m, k);
         fill<<<grid(x.size()), 256>>>(x.bf(), x.size());
         measure(
-            std::string("DiT INT8 ") + name,
+            std::string(fp4 ? "DiT NVFP4 " : "DiT INT8 ") + name,
             [&] {
                 if (std::string_view(name) == "mlp.vid.proj_out")
                     projection_from_gelu(g, weights, x, key);
@@ -104,7 +104,8 @@ int main() try {
     bandwidth();
     for (int width : {128, 256, 512})
         vae_gemm(gpu, width, width);
-    projections(gpu);
+    projections(gpu, false);
+    projections(gpu, true);
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

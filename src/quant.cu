@@ -1,3 +1,4 @@
+#include "fp4.cuh"
 #include "int8_gemm.cuh"
 #include "quant.cuh"
 #include <array>
@@ -15,10 +16,6 @@ struct alignas(8) Brain4 {
 __device__ __forceinline__ float signed_sum4(float a, float b, float c, float d, int digit) {
     return .5f * ((((digit == 3 ? -a : a) + (digit == 2 ? -b : b)) + (digit == 1 ? -c : c)) +
                   (digit == 0 ? -d : d));
-}
-__device__ __forceinline__ Brain gelu_bf16(Brain a) {
-    float v = float(a);
-    return Brain(.5f * v * (1.f + tanhf(.7978845608f * v * (1.f + .044715f * v * v))));
 }
 template <bool Gelu>
 __global__ void pack_int8(const Brain* input, int8_t* packed, float* scales, int k) {
@@ -157,56 +154,99 @@ static Tensor int8_linear(Compute& g, DeviceWeights& weights, const Tensor& x, c
     }
     return y;
 }
-template <bool Gelu> __global__ void amax(Brain4* input, int vectors, int* maximum) {
-    float peak = 0;
+template <bool Gelu> __global__ void amax(const Brain4* input, int vectors, int* maximum) {
+    float peak = Gelu ? -INFINITY : 0.f;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < vectors; i += gridDim.x * 256) {
-        auto x = input[i];
+        auto p = input[i];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            if constexpr (Gelu)
-                x.x[j] = gelu_bf16(x.x[j]);
-            peak = fmaxf(peak, fabsf(float(x.x[j])));
+            float v = float(p.x[j]);
+            peak = fmaxf(peak, Gelu ? v : fabsf(v));
         }
-        if constexpr (Gelu)
-            input[i] = x;
     }
     __shared__ Reduce::TempStorage temp;
-    float b = Reduce(temp).Reduce(peak, cuda::maximum<>{});
+    float block = Reduce(temp).Reduce(peak, cuda::maximum<>{});
+    if constexpr (Gelu) {
+        // GELU is monotone for x>=0. The largest negative-input magnitude
+        // is under 0.18, while GELU(1) exceeds 0.84 (also after BF16 rounding).
+        __shared__ int scan;
+        if (!threadIdx.x) {
+            scan = block < 1.f;
+            if (!scan)
+                atomicMax(maximum, __float_as_int(float(gelu_bf16(Brain(block)))));
+        }
+        __syncthreads();
+        if (!scan)
+            return;
+        peak = 0;
+        for (int i = blockIdx.x * 256 + threadIdx.x; i < vectors; i += gridDim.x * 256) {
+            auto p = input[i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                peak = fmaxf(peak, fabsf(float(gelu_bf16(p.x[j]))));
+        }
+        block = Reduce(temp).Reduce(peak, cuda::maximum<>{});
+    }
     if (!threadIdx.x)
-        atomicMax(maximum, __float_as_int(b));
+        atomicMax(maximum, __float_as_int(block));
 }
+template <bool Gelu>
 __global__ void pack_fp4(const Brain4* input, uint16_t* output, uint8_t* scales, const float* maximum,
-                         int rows, int padded, int k) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    if (i >= padded * (k / 4))
+                         int rows, int k) {
+    int row = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= k / 4)
         return;
-    int row = i / (k / 4), block = i / 4 % (k / 16), lane = i % 4;
+    size_t index = size_t(row) * (k / 4) + col;
     Brain4 values{};
-    if (row < rows)
-        values = input[i];
+    if (row < rows) {
+        values = input[index];
+        if constexpr (Gelu) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                values.x[j] = gelu_bf16(values.x[j]);
+        }
+    }
     float mx = 0;
+#pragma unroll
     for (int j = 0; j < 4; ++j)
         mx = fmaxf(mx, fabsf(float(values.x[j])));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-    float global = fmaxf(float(Brain(*maximum / (448.f * 6.f))), 1e-12f);
+    float global = fmaxf(float(Brain(*maximum / (448.f * 6.f))), 1.e-12f);
     __nv_fp8_e4m3 scale(fminf(448.f, mx / (6.f * global)));
-    if (!lane) {
-        int offset = ((row / 128) * ((k / 16 + 3) / 4) + block / 4) * 512 + (row % 32) * 16 +
-                     row % 128 / 32 * 4 + block % 4;
+    int block = col / 4;
+    if (!(col % 4)) {
+        int offset =
+            ((row / 128) * (k / 64) + block / 4) * 512 + row % 32 * 16 + row % 128 / 32 * 4 + block % 4;
         scales[offset] = scale.__x;
     }
     float divisor = float(scale) * global;
-    auto pair = [&](int j) {
-        float a = divisor ? float(values.x[j]) / divisor : 0.f,
-              b = divisor ? float(values.x[j + 1]) / divisor : 0.f;
-        return __nv_cvt_float2_to_fp4x2(make_float2(b, a), __NV_E2M1, cudaRoundNearest);
-    };
-    output[i] = uint16_t(pair(0)) | (uint16_t(pair(2)) << 8);
+    if (global == 1.e-12f) {
+        // The floor is a full FP32 constant. Use CUDA's original quotient rounding here.
+        auto pair = [&](int j) {
+            float a = divisor ? float(values.x[j]) / divisor : 0.f;
+            float b = divisor ? float(values.x[j + 1]) / divisor : 0.f;
+            return __nv_cvt_float2_to_fp4x2(make_float2(b, a), __NV_E2M1, cudaRoundNearest);
+        };
+        output[index] = uint16_t(pair(0)) | (uint16_t(pair(2)) << 8);
+        return;
+    }
+    unsigned a = fp4_code(values.x[0], divisor), b = fp4_code(values.x[1], divisor);
+    unsigned c = fp4_code(values.x[2], divisor), d = fp4_code(values.x[3], divisor);
+    output[index] = (a << 4) | b | (c << 12) | (d << 8);
 }
 __global__ void fp4_scalars(float* values, const float* maximum, float weight_scale) {
     values[0] = float(Brain(*maximum / (448.f * 6.f))) * weight_scale;
     values[1] = 0;
+}
+__global__ void reduce_row_peaks(const float* rows, int count, int* maximum) {
+    float mx = 0;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < count; i += gridDim.x * 256)
+        mx = fmaxf(mx, rows[i]);
+    __shared__ Reduce::TempStorage tmp;
+    float peak = Reduce(tmp).Reduce(mx, cuda::maximum<>{});
+    if (!threadIdx.x)
+        atomicMax(maximum, __float_as_int(peak));
 }
 struct LtCall {
     cublasLtMatmulDesc_t op{};
@@ -225,7 +265,7 @@ struct FP4Dispatch {
     std::map<std::array<int, 4>, LtCall> plans;
 };
 static Tensor fp4_linear(Compute& g, DeviceWeights& weights, const Tensor& x, const std::string& key,
-                         bool gelu = false) {
+                         bool gelu = false, const float* row_peaks = nullptr) {
     auto& w = weights.file[key + ".weight"];
     int rows = x.rows(), pad = (rows + 15) / 16 * 16, k = x.c, n = w.shape.at(0);
     if (w.shape.at(1) * 2 != k || k % 64 || n % 16)
@@ -236,14 +276,22 @@ static Tensor fp4_linear(Compute& g, DeviceWeights& weights, const Tensor& x, co
         amax<Gelu><<<std::min(1024, grid(x.size() / 4)), 256>>>(x.buf.as<Brain4>(), x.size() / 4,
                                                                 maximum.as<int>());
     };
-    if (gelu)
+    if (row_peaks)
+        reduce_row_peaks<<<std::min(grid(rows), 256), 256>>>(row_peaks, rows, maximum.as<int>());
+    else if (gelu)
         scan.template operator()<true>();
     else
         scan.template operator()<false>();
     Buffer packed(size_t(pad) * k / 2), sf(size_t((pad + 127) / 128 * 128) * (k / 16)),
         acc(size_t(n) * pad * 2);
-    pack_fp4<<<grid(size_t(pad) * k / 4), 256>>>(x.buf.as<Brain4>(), packed.as<uint16_t>(),
-                                                 sf.as<uint8_t>(), maximum.as<float>(), rows, pad, k);
+    auto pack = [&]<bool Gelu>() {
+        pack_fp4<Gelu><<<dim3(pad, (k / 4 + 255) / 256), 256>>>(
+            x.buf.as<Brain4>(), packed.as<uint16_t>(), sf.as<uint8_t>(), maximum.as<float>(), rows, k);
+    };
+    if (gelu)
+        pack.template operator()<true>();
+    else
+        pack.template operator()<false>();
     if (!g.fp4_dispatch)
         g.fp4_dispatch = std::make_shared<FP4Dispatch>();
     bool has_bias = weights.file.contains(key + ".bias");
@@ -313,8 +361,13 @@ Tensor projection(Compute& g, DeviceWeights& weights, const Tensor& x, const std
     return linear(g, weights, x, key);
 }
 
-Tensor projection_from_gelu(Compute& g, DeviceWeights& w, Tensor& input, const std::string& key) {
+Tensor projection_from_gelu(Compute& g, DeviceWeights& w, const Tensor& input, const std::string& key) {
     if (w.file[key + ".weight"].dtype == "I8")
         return int8_linear(g, w, input, key, true);
     return fp4_linear(g, w, input, key, true);
+}
+
+Tensor fp4_projection_with_peaks(Compute& g, DeviceWeights& weights, const Tensor& x,
+                                 const std::string& key, const Buffer& peaks) {
+    return fp4_linear(g, weights, x, key, false, peaks.as<float>());
 }

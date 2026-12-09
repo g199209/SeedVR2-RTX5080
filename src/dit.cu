@@ -40,7 +40,8 @@ __global__ void prepare_modulation(float2* affine, Brain* gates, const Brain* em
         gates[i] = __hadd(row[2], gate[i]);
     }
 }
-__global__ void modulate(Brain* out, const Brain* src, const float2* affine) {
+template <bool Collect>
+__global__ void modulate(Brain* out, const Brain* src, const float2* affine, float* peaks) {
     size_t base = size_t(blockIdx.x) * hidden;
     float s = 0;
     Brain input[hidden / 256];
@@ -56,11 +57,20 @@ __global__ void modulate(Brain* out, const Brain* src, const float2* affine) {
     if (!threadIdx.x)
         inv = rsqrtf(acc / hidden + 1e-5f);
     __syncthreads();
+    float peak = 0;
 #pragma unroll
     for (int j = 0; j < hidden / 256; ++j) {
         int i = j * 256 + threadIdx.x;
         auto p = affine[i];
-        out[base + i] = float(input[j]) * inv * p.x + p.y;
+        Brain value = float(input[j]) * inv * p.x + p.y;
+        out[base + i] = value;
+        if constexpr (Collect)
+            peak = fmaxf(peak, fabsf(float(value)));
+    }
+    if constexpr (Collect) {
+        float maximum = Reduce256(tmp).Reduce(peak, cuda::maximum<>{});
+        if (!threadIdx.x)
+            peaks[blockIdx.x] = maximum;
     }
 }
 __global__ void gated_add(__nv_bfloat162* x, const __nv_bfloat162* delta, const __nv_bfloat162* gate,
@@ -86,10 +96,17 @@ struct Branch {
         }
         return params;
     }
-    Tensor norm(const Tensor& x, int layer) {
-        Tensor out(x.t, x.h, x.w, x.c);
-        modulate<<<x.rows(), 256>>>(out.bf(), x.bf(), coefficients(layer).as<float2>());
-        return out;
+    Tensor project_normalized(const Tensor& x, int layer, const std::string& projection_key) {
+        Tensor normalized(x.t, x.h, x.w, x.c);
+        auto affine = coefficients(layer);
+        if (x.rows() >= 256 && weights.file[projection_key + ".weight"].dtype == "U8") {
+            Buffer peaks(x.rows() * sizeof(float));
+            modulate<true>
+                <<<x.rows(), 256>>>(normalized.bf(), x.bf(), affine.as<float2>(), peaks.as<float>());
+            return fp4_projection_with_peaks(g, weights, normalized, projection_key, peaks);
+        }
+        modulate<false><<<x.rows(), 256>>>(normalized.bf(), x.bf(), affine.as<float2>(), nullptr);
+        return projection(g, weights, normalized, projection_key);
     }
     void residual(Tensor& x, const Tensor& delta, int layer) {
         auto params = coefficients(layer);
@@ -98,7 +115,7 @@ struct Branch {
                                                delta.buf.as<__nv_bfloat162>(), gate, x.size() / 2);
     }
     Tensor qkv(const Tensor& x) {
-        return projection(g, weights, norm(x, 0), key + ".attn.proj_qkv." + side);
+        return project_normalized(x, 0, key + ".attn.proj_qkv." + side);
     }
     void finish(Tensor& x, const Tensor& attn) {
         auto projected = projection(g, weights, attn, key + ".attn.proj_out." + side);
@@ -109,7 +126,7 @@ struct Branch {
             slice.t = slice.h = 1;
             slice.w = std::min<size_t>(8192, x.rows() - start);
             slice.buf.storage = std::shared_ptr<void>(x.buf.storage, x.bf() + start * x.c);
-            auto mid = projection(g, weights, norm(slice, 1), key + ".mlp." + side + ".proj_in");
+            auto mid = project_normalized(slice, 1, key + ".mlp." + side + ".proj_in");
             residual(slice, projection_from_gelu(g, weights, mid, key + ".mlp." + side + ".proj_out"),
                      1);
         }

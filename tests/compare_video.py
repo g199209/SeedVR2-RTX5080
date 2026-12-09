@@ -39,6 +39,33 @@ def audio_hash(path):
     ).strip()
 
 
+def pixel_hash(path):
+    result = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "hash",
+            "-hash",
+            "sha256",
+            "-",
+        ],
+        text=True,
+    )
+    return result.strip().removeprefix("SHA256=")
+
+
 def quality(reference, output):
     ssim = subprocess.run(
         [
@@ -139,6 +166,11 @@ def main():
         type=Path,
         help="Require each frame to match or exceed this encode against the same reference",
     )
+    p.add_argument(
+        "--exact-pixels-against",
+        type=Path,
+        help="Require identical decoded Y, U and V bytes to the control video",
+    )
     args = p.parse_args()
 
     def timestamps(path):
@@ -198,6 +230,15 @@ def main():
                 )
                 passed = False
         scores["per_frame_quality_floor"] = dict(passed=passed, metrics=checks)
+    if args.exact_pixels_against:
+        if timestamps(args.exact_pixels_against) != pts:
+            raise ValueError("pixel comparison video PTS differ from source")
+        actual = pixel_hash(args.output)
+        expected = pixel_hash(args.exact_pixels_against)
+        scores["decoded_yuv420p"] = dict(
+            identical=actual == expected, sha256=actual, control_sha256=expected
+        )
+        passed = passed and actual == expected
     print(json.dumps(scores, indent=2, allow_nan=False))
     return 0 if passed else 1
 
