@@ -39,10 +39,106 @@ def audio_hash(path):
     ).strip()
 
 
+def quality(reference, output):
+    ssim = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-i",
+            reference,
+            "-i",
+            output,
+            "-lavfi",
+            "[0:v]settb=1/1,setpts=N[ref];[1:v]settb=1/1,setpts=N[out];"
+            "[ref][out]ssim=shortest=1:stats_file=-",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    score = float(re.findall(r"All:([0-9.]+)", ssim.stderr)[-1])
+
+    frame_ssim = [float(x) for x in re.findall(r"All:([0-9.]+)", ssim.stdout)]
+
+    def luma(path):
+        return subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-threads",
+                "3",
+                "-i",
+                path,
+                "-vf",
+                "extractplanes=y",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+        )
+
+    procs = [luma(f) for f in (reference, output)]
+    count = 0
+    previous = None
+    deltas = []
+    squares = []
+    try:
+        while True:
+            pair = [proc.stdout.read(2688 * 1536) for proc in procs]
+            if not all(pair):
+                if any(pair):
+                    raise ValueError("reference/output frame counts differ")
+                break
+            a, b = [np.frombuffer(x, np.uint8).astype(np.int16) for x in pair]
+            err = a - b
+            squares.append(float(np.mean(err.astype(np.float32) ** 2)))
+            if previous is not None:
+                deltas.append(float(np.mean(np.abs(err - previous))))
+            previous = err
+            count += 1
+        for proc in procs:
+            if proc.wait():
+                raise RuntimeError("FFmpeg decode failed")
+    finally:
+        for proc in procs:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    if not count or len(frame_ssim) != count:
+        raise ValueError("incomplete per-frame metrics")
+    mse = sum(squares) / count
+    scores = dict(
+        frames=count,
+        ssim=score,
+        luma_psnr_dB=float(10 * np.log10(255**2 / mse)) if mse else None,
+        luma_identical=bool(mse == 0),
+        temporal_luma_mae=sum(deltas) / max(1, count - 1),
+    )
+    return scores, dict(ssim=frame_ssim, luma_mse=squares, temporal_luma_mae=deltas)
+
+
 def main():
     p = argparse.ArgumentParser()
     for name in ("source", "reference", "output"):
         p.add_argument(name, type=Path)
+    p.add_argument(
+        "--floor-against",
+        type=Path,
+        help="Require each frame to match or exceed this encode against the same reference",
+    )
     args = p.parse_args()
 
     def timestamps(path):
@@ -75,96 +171,36 @@ def main():
         entries = "packet=pts_time,dts_time,duration_time"
         if probe(args.source, entries, "a:0") != probe(args.output, entries, "a:0"):
             raise ValueError("AAC packet timestamps differ")
-    ssim = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-i",
-            args.reference,
-            "-i",
-            args.output,
-            "-lavfi",
-            "ssim=shortest=1",
-            "-an",
-            "-f",
-            "null",
-            "-",
-        ],
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    score = float(re.findall(r"All:([0-9.]+)", ssim.stderr)[-1])
-
-    def luma(path):
-        return subprocess.Popen(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-threads",
-                "3",
-                "-i",
-                path,
-                "-vf",
-                "extractplanes=y",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "gray",
-                "-",
-            ],
-            stdout=subprocess.PIPE,
-        )
-
-    procs = [luma(f) for f in (args.reference, args.output)]
-    count = 0
-    previous = None
-    delta = 0.0
-    squared = 0.0
-    try:
-        while True:
-            pair = [proc.stdout.read(2688 * 1536) for proc in procs]
-            if not all(pair):
-                if any(pair):
-                    raise ValueError("reference/output frame counts differ")
-                break
-            a, b = [np.frombuffer(x, np.uint8).astype(np.int16) for x in pair]
-            err = a - b
-            squared += np.mean(err.astype(np.float32) ** 2)
-            if previous is not None:
-                delta += np.mean(np.abs(err - previous))
-            previous = err
-            count += 1
-        for proc in procs:
-            if proc.wait():
-                raise RuntimeError("FFmpeg decode failed")
-    finally:
-        for proc in procs:
-            proc.stdout.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-    print(
-        json.dumps(
-            dict(
-                frames=count,
-                pts_match=True,
-                ssim=score,
-                luma_psnr_dB=float(10 * np.log10(255**2 / (squared / count)))
-                if squared
-                else None,
-                luma_identical=bool(squared == 0),
-                temporal_luma_mae=delta / max(1, count - 1),
-                streams=out,
-            ),
-            indent=2,
-            allow_nan=False,
-        )
-    )
+    scores, frames = quality(args.reference, args.output)
+    scores.update(pts_match=True, streams=out)
+    passed = True
+    if args.floor_against:
+        if timestamps(args.floor_against) != pts:
+            raise ValueError("quality floor video PTS differ from source")
+        _, floor = quality(args.reference, args.floor_against)
+        checks = {}
+        for metric, values in frames.items():
+            # MSE is monotonic in the opposite direction to PSNR, including for identical frames.
+            direction = 1 if metric == "ssim" else -1
+            margins = [
+                direction * (a - b) for a, b in zip(values, floor[metric], strict=True)
+            ]
+            misses = [i for i, value in enumerate(margins) if value < 0]
+            checks[metric] = dict(
+                samples=len(margins),
+                below_floor=len(misses),
+                min_margin=min(margins, default=None),
+            )
+            if misses:
+                # A temporal residual belongs to the later frame in the pair.
+                checks[metric]["first_failing_frame_0based"] = misses[0] + (
+                    metric == "temporal_luma_mae"
+                )
+                passed = False
+        scores["per_frame_quality_floor"] = dict(passed=passed, metrics=checks)
+    print(json.dumps(scores, indent=2, allow_nan=False))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
