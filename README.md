@@ -92,4 +92,4 @@ Full-shot A/B results, hardware counters, per-frame checks and the selected prod
 
 ## License
 
-This project's source code is licensed under the GNU General Public License version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE). Model weights and third-party dependencies are covered by their respective licenses.
+This project's source code is licensed under the GNU Affero General Public License version 3 only (`AGPL-3.0-only`). See [LICENSE](LICENSE). Model weights and third-party dependencies are covered by their respective licenses.
