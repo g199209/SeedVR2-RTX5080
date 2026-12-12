@@ -89,3 +89,7 @@ The model architecture and reference fixtures follow the [ByteDance SeedVR imple
 Run `build/bench_roofline` on an idle GPU to measure device copy bandwidth, FP16 Winograd GEMMs and the INT8 and NVFP4 projections including activation packing. `build/bench_nvfp4_gemm` times cuBLASLt candidates on the production video shapes and reports how many BF16 outputs differ from the default heuristic. `build/validate_fp4` checks midpoint rounding, BF16 GELU bounds and the fused projection against an explicitly materialized activation. Run `python tests/count_contractions.py --frames 141 --precision nvfp4 --mode fast --sm-mhz 3090` for video projection and spatial Winograd operation counts at the original 2688×1536 benchmark geometry. The comparison reports frame-level margins against the same ComfyUI reference, including the worst SSIM and luma PSNR margins. `--floor-against` enforces a zero-loss threshold. `--exact-pixels-against` compares SHA-256 over decoded Y, U and V bytes.
 
 Full-shot A/B results, hardware counters, per-frame checks and the selected production settings are in the [RTX 5080 benchmark](BENCHMARK.md).
+
+## License
+
+This project's source code is licensed under the GNU General Public License version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE). Model weights and third-party dependencies are covered by their respective licenses.
