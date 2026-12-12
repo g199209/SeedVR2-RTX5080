@@ -25,10 +25,11 @@ int main(int argc, char** argv) try {
                      "[--mode "
                      "fast|reference] [--chunk 13] "
                      "[--tile 768] [--seed 42] [--models DIR] [--segment-frames N]\n"
-                     "       seedvr2 inspect CHECKPOINT\n";
+                     "       seedvr2 inspect CHECKPOINT\n"
+                     "Default model directory: $SEEDVR2_MODEL_DIR or ./models\n";
         return argc == 2 && std::string_view(argv[1]) == "--help" ? 0 : 2;
     }
-    Options opts{argv[1], argv[2], model_root};
+    Options opts{argv[1], argv[2], default_model_dir()};
     for (int i = 3; i < argc; i += 2) {
         if (i + 1 == argc)
             throw std::runtime_error("missing option value");

@@ -19,7 +19,7 @@ __global__ void mismatch(const Brain* a, const Brain* b, size_t n, unsigned* dif
 }
 int main() try {
     Compute gpu;
-    Weights file(std::filesystem::path(model_root) / fp4_name);
+    Weights file(default_model_dir() / fp4_name);
     DeviceWeights weights(file, true);
     // The 64512-row matrices cover four full latent frames. MLP projections
     // use 8192-row chunks and a 7168-row tail.

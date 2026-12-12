@@ -108,7 +108,7 @@ void vae_gemm(Compute& g, int ci, int co, bool reference) {
         2. * planes * frames * n * co * k, "TFLOP/s", 1e12);
 }
 void projections(Compute& g, bool fp4) {
-    Weights file(std::filesystem::path(model_root) / (fp4 ? fp4_name : int8_name));
+    Weights file(default_model_dir() / (fp4 ? fp4_name : int8_name));
     DeviceWeights weights(file, true);
     for (auto name :
          {"attn.proj_qkv.vid", "attn.proj_out.vid", "mlp.vid.proj_in", "mlp.vid.proj_out"}) {

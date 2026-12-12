@@ -194,7 +194,7 @@ Even at the maximum reported 3090 MHz throughout, the default schedule needs at 
 
 ### Validation and earlier results
 
-The C++23 release uses nvcc 13.3, Clang 21, cuDNN 9.29, CUTLASS 4.9.0 and FFmpeg 9.1. The final rebuild (SHA-256 `50832545437f7dee9276053980d939213534077f417c3a08455969966d8a59bd`) included the updated CLI help and reproduced the measured stress MP4 byte-for-byte. All three model SHA-256 checks passed in `./models`. The QKV fixture matches the reference to better than 1e-6. The full NVFP4 latent still differs from its same-precision ComfyUI fixture by approximately 0.27 relative RMS, above the 0.12 test limit. INT8 passed at 0.042592. A six-frame VFR input preserved both nonuniform intervals.
+The C++23 release uses nvcc 13.3, Clang 21, cuDNN 9.29, CUTLASS 4.9.0 and FFmpeg 9.1. The final rebuild (SHA-256 `50832545437f7dee9276053980d939213534077f417c3a08455969966d8a59bd`) included the updated CLI help and reproduced the measured stress MP4 byte-for-byte. All three model files matched the checksums in `models.sha256`. The QKV fixture matches the reference to better than 1e-6. The full NVFP4 latent still differs from its same-precision ComfyUI fixture by approximately 0.27 relative RMS, above the 0.12 test limit. INT8 passed at 0.042592. A six-frame VFR input preserved both nonuniform intervals.
 
 #### Original native release
 

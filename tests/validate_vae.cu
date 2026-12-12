@@ -74,7 +74,7 @@ int main(int argc, char** argv) try {
     Compute gpu;
     check_shuffled_projection(512, 2);
     check_shuffled_projection(256, 1);
-    Weights file(fs::path(model_root) / vae_name);
+    Weights file(default_model_dir() / vae_name);
     Vae vae(gpu, file);
     auto pixels = read_half(folder / "pixels.f16", 9 * 64 * 64 * 3);
     auto z = read_half(folder / "latent.f16", 3 * 8 * 8 * 16);

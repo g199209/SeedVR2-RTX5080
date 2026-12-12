@@ -1,4 +1,5 @@
 #include "weights.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
@@ -7,6 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <yyjson.h>
+
+std::filesystem::path default_model_dir() {
+    if (const char* dir = std::getenv("SEEDVR2_MODEL_DIR"); dir && *dir)
+        return dir;
+    return "models";
+}
 
 static uint64_t field(yyjson_val* array, size_t index) {
     auto* value = yyjson_arr_get(array, index);

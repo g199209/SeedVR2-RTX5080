@@ -16,7 +16,7 @@ cmake --build --preset rtx5080
 
 The default is `--precision nvfp4 --mode fast --chunk 13 --tile 768 --seed 42`. It uses the standard 7B NVFP4 checkpoint, PyAV-compatible chroma reconstruction and the faster spatial Winograd transform. Use `--mode reference` with NVFP4 for the original native chroma filter and VAE arithmetic. `--precision int8` selects the 7B ConvRot checkpoint. Use a new output filename for each run. The program publishes it after the encoder and MP4 muxer finish successfully.
 
-The default model directory is `./models`. Put the following files directly in that directory. The default loads the NVFP4 checkpoint. The INT8 option loads the ConvRot checkpoint.
+The CLI and native tools look for models in `./models` relative to the working directory. Set `SEEDVR2_MODEL_DIR` to use a shared model directory. For an individual inference run, `--models DIR` takes precedence. Put the following files directly in the selected directory. The default loads the NVFP4 checkpoint. The INT8 option loads the ConvRot checkpoint.
 
 ```text
 seedvr2_ema_vae_fp16.safetensors
@@ -25,12 +25,13 @@ seedvr2_7b_nvfp4.safetensors
 ```
 
 ```sh
+model_dir="${SEEDVR2_MODEL_DIR:-./models}"
 manifest="$(pwd)/models.sha256"
-(cd ./models && sha256sum -c "$manifest")
-./build/seedvr2 inspect ./models/seedvr2_7b_int8_convrot.safetensors
+(cd "$model_dir" && sha256sum -c "$manifest")
+./build/seedvr2 inspect "$model_dir/seedvr2_7b_int8_convrot.safetensors"
 ```
 
-The release checks the tensor shapes, dtypes and quantization scheme before decoding. `--models DIR` selects another copy of the same architecture. [Comfy-Org weights](https://huggingface.co/Comfy-Org/SeedVR2)
+The release checks the tensor shapes, dtypes and quantization scheme before decoding. [Comfy-Org weights](https://huggingface.co/Comfy-Org/SeedVR2)
 
 ## Runtime
 

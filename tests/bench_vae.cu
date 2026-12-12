@@ -4,7 +4,7 @@
 int main(int argc, char** argv) try {
     int tile = argc > 1 ? std::stoi(argv[1]) : 768, repeats = argc > 2 ? std::stoi(argv[2]) : 3;
     Compute g;
-    Weights f(std::filesystem::path(model_root) / vae_name);
+    Weights f(default_model_dir() / vae_name);
     Vae vae(g, f);
     Tensor z(1, tile / 8, tile / 8, 16);
     GPU(cudaMemset(z.data(), 0, z.size() * 2));

@@ -56,7 +56,7 @@ int main() try {
     GPU(cudaMemsetAsync(errors.storage.get(), 0, sizeof(unsigned)));
     check_rounding<<<dim3(256, 127, 256), 256>>>(errors.as<unsigned>());
     check_gelu_bounds<<<256, 256>>>(errors.as<unsigned>());
-    Weights file(std::filesystem::path(model_root) / fp4_name);
+    Weights file(default_model_dir() / fp4_name);
     DeviceWeights weights(file, true);
     Tensor raw(1, 1, 65, 12288), activated(1, 1, 65, 12288);
     const std::string key = "blocks.0.mlp.vid.proj_out";

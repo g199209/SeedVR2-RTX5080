@@ -37,7 +37,7 @@ class Weights {
     size_t length{};
     std::map<std::string, Weight> entries;
 };
-inline constexpr auto model_root = "./models";
+std::filesystem::path default_model_dir();
 inline constexpr auto vae_name = "seedvr2_ema_vae_fp16.safetensors";
 inline constexpr auto int8_name = "seedvr2_7b_int8_convrot.safetensors";
 inline constexpr auto fp4_name = "seedvr2_7b_nvfp4.safetensors";
