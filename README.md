@@ -2,7 +2,68 @@
 
 A C++23/CUDA video restoration CLI specialized for the standard SeedVR2-7B checkpoint and RTX 5080. It reads H.264 8-bit SDR video in FFmpeg `yuv420p` format at the input stream’s resolution and writes a scaled H.264 MP4. It preserves video PTS and copies the selected AAC stream when present. Output uses limited-range BT.709 YUV with the sRGB transfer characteristic.
 
-## Build and run
+## Run the prebuilt CLI
+
+The [v0.1.0 release](https://github.com/g199209/SeedVR2-RTX5080/releases/tag/v0.1.0) includes a Linux x86_64 binary for the RTX 5080 (SM 12.0), tested on Ubuntu 24.04 under WSL2. Run the following commands in Bash inside Ubuntu. The binary uses CUDA and FFmpeg shared libraries. Model files are downloaded separately.
+
+### 1. Set up the NVIDIA runtime
+
+On WSL2, install a CUDA 13.3-capable NVIDIA driver on **Windows**. Run `nvidia-smi` inside Ubuntu and confirm that it lists your RTX 5080. Install the Ubuntu 24.04 runtime packages below once. These packages supply CUDA Runtime 13.3, cuBLAS/cuBLASLt 13 and cuDNN 9 for CUDA 13. The tested cuDNN version is 9.29. [NVIDIA WSL setup](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl xz-utils
+curl -fL --retry 3 -o cuda-keyring.deb \
+  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring.deb
+sudo apt-get update
+sudo apt-get install -y cuda-cudart-13-3 libcublas-13-3 libcudnn9-cuda-13
+```
+
+### 2. Download and extract the release
+
+```bash
+release=https://github.com/g199209/SeedVR2-RTX5080/releases/download/v0.1.0
+package=seedvr2-v0.1.0-ubuntu24.04-x86_64-sm120
+curl -fL --retry 3 -O "$release/$package.tar.gz"
+curl -fL --retry 3 -O "$release/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS && tar -xzf "$package.tar.gz"
+cd "$package"
+```
+
+The CLI uses FFmpeg 9.1 **shared** libraries (`libavformat.so.63`, `libavcodec.so.63`, `libavutil.so.61`) with `h264_cuvid` and `h264_nvenc`. If those libraries are already on the system loader path, continue to step 3. Otherwise extract this Linux build into the package's `ffmpeg/` directory. The binary automatically looks in `ffmpeg/lib`. [FFmpeg shared builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases)
+
+```bash
+curl -fL --retry 3 -o ffmpeg.tar.xz \
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz
+mkdir -p ffmpeg
+tar -xJf ffmpeg.tar.xz --strip-components=1 -C ffmpeg
+./bin/seedvr2 --help
+```
+
+### 3. Download the two default weights and restore a video
+
+Run from the extracted package directory. The VAE and standard 7B NVFP4 checkpoint total about **4.9 GiB**. If you already have both files, skip the download and pass their directory with `--models DIR`. [Model files](https://huggingface.co/Comfy-Org/SeedVR2/tree/a31b4bb015e3c4c5e0f518cfbe071c808e3929ce)
+
+```bash
+weights=https://huggingface.co/Comfy-Org/SeedVR2/resolve/a31b4bb015e3c4c5e0f518cfbe071c808e3929ce
+mkdir -p models
+curl -fL --retry 3 -C - -o models/seedvr2_ema_vae_fp16.safetensors \
+  "$weights/vae/seedvr2_ema_vae_fp16.safetensors"
+curl -fL --retry 3 -C - -o models/seedvr2_7b_nvfp4.safetensors \
+  "$weights/diffusion_models/seedvr2_7b_nvfp4.safetensors"
+grep -E '(_nvfp4|_vae_fp16)\.safetensors$' models.sha256 | (cd models && sha256sum --check -)
+```
+
+Replace `input.mp4` with your H.264 8-bit SDR video and choose a new output path. This example restores at 2×. For a fractional scale, use e.g. `--scale 1.5`.
+
+```bash
+./bin/seedvr2 input.mp4 output.mp4 --scale 2
+```
+
+If the loader reports a missing library, `ldd ./bin/seedvr2` shows the unresolved name. For the default NVFP4 mode, check the NVIDIA driver (including NVML, NVDEC and NVENC), CUDA Runtime/cuBLAS, cuDNN, and the FFmpeg shared libraries above.
+
+## Build from source
 
 The WSL2 preset uses Clang 21, nvcc 13.3, cuDNN 9.29, NVML, CMake, Ninja, yyjson and FFmpeg 9.1 development libraries with NVDEC and NVENC support. CMake downloads the pinned CUTLASS headers on first configuration.
 
@@ -11,6 +72,8 @@ cmake --preset rtx5080
 cmake --build --preset rtx5080
 ./build/seedvr2 input.mp4 output.mp4 --scale 1.5
 ```
+
+The `rtx5080-release` configure and build presets produce the binary used in the release layout. Place that executable in `bin/` beside the package's optional `ffmpeg/` directory.
 
 `--scale` accepts a finite number from **1.0 to 4.0** inclusive, default **2.0**. Each scaled picture dimension rounds to the nearest even pixel, with ties rounded up. The model and encoder then use dimensions rounded **up to multiples of 16**. The resized RGB picture extends its right and bottom edge pixels into that alignment area. The complete aligned frame goes through restoration, color transfer and encoding. For example, 962×542 at 1.5× gives a 1444×814 picture in a **1456×816** output. At 1× the engine restores at the input size with the same alignment rule.
 

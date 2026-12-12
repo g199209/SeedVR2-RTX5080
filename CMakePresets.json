@@ -11,6 +11,18 @@
       "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/clang++-21",
       "CMAKE_CUDA_ARCHITECTURES": "120"
     }
+  }, {
+    "name": "rtx5080-release",
+    "inherits": "rtx5080",
+    "binaryDir": "${sourceDir}/build/release",
+    "cacheVariables": {
+      "CMAKE_BUILD_WITH_INSTALL_RPATH": "ON",
+      "CMAKE_INSTALL_RPATH": "$ORIGIN/../ffmpeg/lib;/usr/lib/x86_64-linux-gnu",
+      "CMAKE_EXE_LINKER_FLAGS": "-Wl,--disable-new-dtags"
+    }
   }],
-  "buildPresets": [{"name":"rtx5080","configurePreset":"rtx5080"}]
+  "buildPresets": [
+    {"name":"rtx5080","configurePreset":"rtx5080"},
+    {"name":"rtx5080-release","configurePreset":"rtx5080-release"}
+  ]
 }
